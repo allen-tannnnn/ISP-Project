@@ -34,6 +34,7 @@ from courtvision.calibration import (
     reprojection_error,
 )
 from courtvision.detection import process_video
+from courtvision.ui.ball_ui import render_ball_test
 from courtvision.ui.detection_ui import (
     _cached_player_detector,
     render_detection_test,
@@ -546,6 +547,7 @@ else:
                         frame_index,
                         st.session_state.get("calibration_homography"),
                     )
+                    render_ball_test(frame_bgr, frame_index)
 
                     st.subheader("Analyze full clip")
                     frame_step = st.selectbox(

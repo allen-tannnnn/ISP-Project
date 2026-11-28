@@ -25,6 +25,12 @@ class RejectedCourtPlayerDetection(CourtPlayerDetection):
     reason: str
 
 
+class BallDetection(TypedDict):
+    center: tuple[float, float]
+    bbox: tuple[float, float, float, float]
+    confidence: float
+
+
 def _validate_margin(name: str, margin: float) -> float:
     try:
         value = float(margin)
@@ -89,6 +95,81 @@ class PlayerDetector:
                     }
                 )
         return detections
+
+
+class BallDetector:
+    """Detect the highest-confidence ball in a BGR frame."""
+
+    def __init__(
+        self,
+        model_path: str | Path = "models/best.pt",
+        conf: float = 0.15,
+        imgsz: int = 1280,
+    ):
+        model_file = Path(model_path)
+        if not model_file.is_file():
+            raise RuntimeError(f"Ball model not found at {model_file}.")
+
+        try:
+            from ultralytics import YOLO
+        except ImportError as error:
+            raise RuntimeError(
+                "Ball detection requires the Ultralytics package."
+            ) from error
+
+        try:
+            self.model = YOLO(str(model_file))
+        except Exception as error:
+            raise RuntimeError(
+                f"Failed to load ball model {str(model_file)!r}: {error}"
+            ) from error
+        self.conf = conf
+        self.imgsz = imgsz
+
+    def detect_ball(
+        self,
+        frame_bgr: np.ndarray,
+        conf: float | None = None,
+        imgsz: int | None = None,
+    ) -> BallDetection | None:
+        """Return the highest-confidence ball detection in original pixels."""
+        if (
+            not isinstance(frame_bgr, np.ndarray)
+            or frame_bgr.ndim != 3
+            or frame_bgr.shape[0] == 0
+            or frame_bgr.shape[1] == 0
+            or frame_bgr.shape[2] != 3
+        ):
+            raise ValueError("frame_bgr must be a non-empty BGR image.")
+
+        results = self.model.predict(
+            source=frame_bgr,
+            conf=self.conf if conf is None else conf,
+            imgsz=self.imgsz if imgsz is None else imgsz,
+            classes=None,
+            device="cpu",
+            verbose=False,
+        )
+        best_detection: BallDetection | None = None
+        for result in results:
+            if result.boxes is None:
+                continue
+            for box in result.boxes:
+                confidence = float(box.conf[0])
+                if (
+                    best_detection is not None
+                    and confidence <= best_detection["confidence"]
+                ):
+                    continue
+                x1, y1, x2, y2 = (
+                    float(value) for value in box.xyxy[0].tolist()
+                )
+                best_detection = {
+                    "center": ((x1 + x2) / 2.0, (y1 + y2) / 2.0),
+                    "bbox": (x1, y1, x2, y2),
+                    "confidence": confidence,
+                }
+        return best_detection
 
 
 def filter_on_court(

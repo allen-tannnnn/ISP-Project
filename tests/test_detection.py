@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from courtvision.detection import (
+    BallDetector,
     PlayerDetection,
     classify_detections,
     filter_on_court,
@@ -9,6 +10,11 @@ from courtvision.detection import (
     select_players,
 )
 from courtvision.video_io import VideoMeta
+
+
+def test_ball_detector_raises_for_missing_model_path(tmp_path):
+    with pytest.raises(RuntimeError, match="Ball model not found"):
+        BallDetector(model_path=tmp_path / "missing.pt")
 
 
 HOMOGRAPHY = np.array(
