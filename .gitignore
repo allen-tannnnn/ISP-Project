@@ -30,6 +30,7 @@ data/sample_clips/*
 !data/sample_clips/.gitkeep
 data/ball_frames/
 data/ball_eval/
+data/
 
 # Model weights (keep a small folder placeholder)
 *.pt
