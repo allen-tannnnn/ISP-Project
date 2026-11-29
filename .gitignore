@@ -28,6 +28,8 @@ data/**/*.webm
 data/**/*.m4v
 data/sample_clips/*
 !data/sample_clips/.gitkeep
+data/ball_frames/
+data/ball_eval/
 
 # Model weights (keep a small folder placeholder)
 *.pt
