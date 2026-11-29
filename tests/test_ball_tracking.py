@@ -4,6 +4,7 @@ import pytest
 from pandas.testing import assert_frame_equal
 
 from courtvision.ball_tracking import (
+    bounces_to_court,
     clean_ball_track,
     detect_bounces,
     summarize_track,
@@ -208,3 +209,44 @@ def test_empty_and_all_nan_tracks_return_empty_bounce_frames():
 
     assert detect_bounces(empty).empty
     assert detect_bounces(all_nan).empty
+
+
+def test_bounces_to_court_maps_points_and_flags_off_court():
+    homography = np.array(
+        [
+            [0.1, 0.0, 0.0],
+            [0.0, 0.1, 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+    )
+    bounces = pd.DataFrame(
+        {
+            "frame_index": [1, 2],
+            "time_sec": [0.1, 0.2],
+            "x_px": [100.0, 500.0],
+            "y_px": [200.0, 900.0],
+        }
+    )
+    original = bounces.copy(deep=True)
+
+    mapped = bounces_to_court(bounces, homography)
+
+    assert mapped.loc[0, "court_x_ft"] == pytest.approx(10.0)
+    assert mapped.loc[0, "court_y_ft"] == pytest.approx(20.0)
+    assert mapped["on_court"].tolist() == [True, False]
+    assert_frame_equal(bounces, original)
+
+
+def test_bounces_to_court_handles_empty_input():
+    empty = pd.DataFrame(columns=["x_px", "y_px"])
+
+    mapped = bounces_to_court(empty, np.eye(3))
+
+    assert mapped.empty
+    assert mapped.columns.tolist() == [
+        "x_px",
+        "y_px",
+        "court_x_ft",
+        "court_y_ft",
+        "on_court",
+    ]

@@ -39,6 +39,7 @@ from courtvision.ui.detection_ui import (
     _cached_player_detector,
     render_detection_test,
 )
+from courtvision.ui.bounce_ui import render_bounce_map
 from courtvision.video_io import (
     VideoReadError,
     get_frame,
@@ -762,3 +763,6 @@ if detections_df is not None:
         )
         metrics_column.metric("Rows interpolated", f"{rows_interpolated:,}")
         st.caption("Far-side positions are less precise than near-side ones.")
+
+
+render_bounce_map()

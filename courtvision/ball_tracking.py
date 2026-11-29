@@ -3,6 +3,8 @@
 import numpy as np
 import pandas as pd
 
+from courtvision.calibration import pixel_to_court
+
 
 _STATUSES = (
     "detected",
@@ -342,3 +344,48 @@ def detect_bounces(
         for group in groups
     ]
     return pd.DataFrame(bounces, columns=_BOUNCE_COLUMNS)
+
+
+def bounces_to_court(
+    bounces_df: pd.DataFrame,
+    H: np.ndarray,
+    margin_x_ft: float = 4,
+    margin_y_ft: float = 6,
+) -> pd.DataFrame:
+    """Map bounce pixels to court feet and classify points within margins."""
+    missing_columns = {"x_px", "y_px"}.difference(bounces_df.columns)
+    if missing_columns:
+        raise ValueError(
+            "Bounce data is missing required columns: "
+            + ", ".join(sorted(missing_columns))
+        )
+
+    result = bounces_df.copy(deep=True)
+    if result.empty:
+        result["court_x_ft"] = pd.Series(index=result.index, dtype=float)
+        result["court_y_ft"] = pd.Series(index=result.index, dtype=float)
+        result["on_court"] = pd.Series(index=result.index, dtype=bool)
+        return result
+
+    pixels = np.column_stack(
+        (
+            pd.to_numeric(result["x_px"], errors="coerce").to_numpy(
+                dtype=float,
+                na_value=np.nan,
+            ),
+            pd.to_numeric(result["y_px"], errors="coerce").to_numpy(
+                dtype=float,
+                na_value=np.nan,
+            ),
+        )
+    )
+    court_points = pixel_to_court(H, pixels)
+    result["court_x_ft"] = court_points[:, 0]
+    result["court_y_ft"] = court_points[:, 1]
+    result["on_court"] = (
+        (court_points[:, 0] >= -margin_x_ft)
+        & (court_points[:, 0] <= 36.0 + margin_x_ft)
+        & (court_points[:, 1] >= -margin_y_ft)
+        & (court_points[:, 1] <= 78.0 + margin_y_ft)
+    )
+    return result
