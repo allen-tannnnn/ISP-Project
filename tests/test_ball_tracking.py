@@ -1,8 +1,13 @@
 import numpy as np
 import pandas as pd
+import pytest
 from pandas.testing import assert_frame_equal
 
-from courtvision.ball_tracking import clean_ball_track, summarize_track
+from courtvision.ball_tracking import (
+    clean_ball_track,
+    detect_bounces,
+    summarize_track,
+)
 
 
 def _track(times, centers, frame_step=1):
@@ -93,3 +98,113 @@ def test_input_is_unchanged_and_result_preserves_index_order():
     assert_frame_equal(df, original)
     assert cleaned.index.tolist() == [8, 3, 12]
     assert cleaned["frame_index"].tolist() == [0, 1, 2]
+
+
+def _bounce_track(times, y_values):
+    return pd.DataFrame(
+        {
+            "frame_index": range(len(times)),
+            "time_sec": times,
+            "x": np.arange(len(times), dtype=float),
+            "y": y_values,
+            "status": [
+                "detected" if np.isfinite(y) else "missing"
+                for y in y_values
+            ],
+        }
+    )
+
+
+def test_detects_one_bounce_at_the_bottom_of_a_v():
+    times = np.arange(0.0, 0.501, 0.05)
+    y_values = [0, 30, 60, 90, 120, 150, 120, 90, 60, 30, 0]
+    df = _bounce_track(times, y_values)
+    original = df.copy(deep=True)
+
+    bounces = detect_bounces(df, window_s=0.1)
+
+    assert len(bounces) == 1
+    assert bounces.iloc[0]["time_sec"] == pytest.approx(0.25)
+    assert bounces.iloc[0]["y_px"] == 150
+    assert bounces.iloc[0]["frame_index"] == 5
+    assert_frame_equal(df, original)
+
+
+def test_monotone_fall_has_no_bounces():
+    df = _bounce_track(
+        np.arange(0.0, 0.501, 0.05),
+        np.arange(0, 301, 30),
+    )
+
+    bounces = detect_bounces(df)
+
+    assert bounces.empty
+    assert bounces.columns.tolist() == [
+        "frame_index",
+        "time_sec",
+        "x_px",
+        "y_px",
+        "drop_px",
+        "rise_px",
+    ]
+
+
+def test_does_not_detect_bounce_across_a_time_hole():
+    df = _bounce_track(
+        [0.0, 0.05, 0.1, 0.15, 0.3, 0.35, 0.4, 0.45, 0.5],
+        [0, 30, 60, 90, 120, 90, 60, 30, 0],
+    )
+
+    bounces = detect_bounces(df, window_s=0.15)
+
+    assert bounces.empty
+
+
+def test_detects_two_bounces_one_second_apart():
+    times = np.arange(0.0, 1.501, 0.05)
+    y_values = []
+    for time_sec in times:
+        if time_sec <= 0.25:
+            y_values.append(time_sec * 600)
+        elif time_sec <= 0.5:
+            y_values.append((0.5 - time_sec) * 600)
+        elif time_sec <= 0.75:
+            y_values.append(0)
+        elif time_sec <= 1.25:
+            y_values.append((time_sec - 0.75) * 300)
+        else:
+            y_values.append((1.5 - time_sec) * 600)
+    df = _bounce_track(times, y_values)
+
+    bounces = detect_bounces(df)
+
+    assert bounces["time_sec"].tolist() == pytest.approx([0.25, 1.25])
+
+
+@pytest.mark.parametrize("sample_interval", [0.033, 0.1])
+def test_bounce_detection_uses_time_windows_across_step_sizes(sample_interval):
+    times = np.arange(0.0, 1.0 + sample_interval / 2, sample_interval)
+    y_values = 150 - 300 * np.abs(times - 0.5)
+    df = _bounce_track(times, y_values)
+
+    bounces = detect_bounces(df)
+
+    assert len(bounces) == 1
+    assert bounces.iloc[0]["time_sec"] == pytest.approx(0.5, abs=0.05)
+
+
+def test_empty_and_all_nan_tracks_return_empty_bounce_frames():
+    columns = ["frame_index", "time_sec", "x", "y", "status"]
+    empty = pd.DataFrame(columns=columns)
+    all_nan = pd.DataFrame(
+        {
+            "frame_index": [0, 1, 2],
+            "time_sec": [0.0, 0.1, 0.2],
+            "x": [np.nan, np.nan, np.nan],
+            "y": [np.nan, np.nan, np.nan],
+            "status": ["missing"] * 3,
+        }
+    )
+
+    assert detect_bounces(empty).empty
+    assert detect_bounces(all_nan).empty
