@@ -351,8 +351,14 @@ def bounces_to_court(
     H: np.ndarray,
     margin_x_ft: float = 4,
     margin_y_ft: float = 6,
+    court_type: str = "singles",
+    band_ft: float = 1.0,
 ) -> pd.DataFrame:
-    """Map bounce pixels to court feet and classify points within margins."""
+    """Map bounce pixels to court feet and classify their line calls."""
+    if not isinstance(court_type, str) or court_type not in ("singles", "doubles"):
+        raise ValueError("court_type must be either 'singles' or 'doubles'.")
+    band_ft = _finite_nonnegative("band_ft", band_ft)
+
     missing_columns = {"x_px", "y_px"}.difference(bounces_df.columns)
     if missing_columns:
         raise ValueError(
@@ -365,6 +371,8 @@ def bounces_to_court(
         result["court_x_ft"] = pd.Series(index=result.index, dtype=float)
         result["court_y_ft"] = pd.Series(index=result.index, dtype=float)
         result["on_court"] = pd.Series(index=result.index, dtype=bool)
+        result["call"] = pd.Series(index=result.index, dtype=object)
+        result["distance_to_line_ft"] = pd.Series(index=result.index, dtype=float)
         return result
 
     pixels = np.column_stack(
@@ -388,4 +396,32 @@ def bounces_to_court(
         & (court_points[:, 1] >= -margin_y_ft)
         & (court_points[:, 1] <= 78.0 + margin_y_ft)
     )
+
+    x_min, x_max = (4.5, 31.5) if court_type == "singles" else (0.0, 36.0)
+    x_values = court_points[:, 0]
+    y_values = court_points[:, 1]
+    inside = (
+        (x_values >= x_min)
+        & (x_values <= x_max)
+        & (y_values >= 0.0)
+        & (y_values <= 78.0)
+    )
+    outside_x = np.maximum(np.maximum(x_min - x_values, 0), x_values - x_max)
+    outside_y = np.maximum(np.maximum(-y_values, 0), y_values - 78.0)
+    inside_distance = np.minimum.reduce(
+        (
+            x_values - x_min,
+            x_max - x_values,
+            y_values,
+            78.0 - y_values,
+        )
+    )
+    distance = np.where(inside, inside_distance, -np.hypot(outside_x, outside_y))
+    calls = np.where(
+        (np.abs(distance) < band_ft) | (distance == 0),
+        "close",
+        np.where(distance > 0, "in", "out"),
+    )
+    result["call"] = calls
+    result["distance_to_line_ft"] = distance
     return result

@@ -249,4 +249,32 @@ def test_bounces_to_court_handles_empty_input():
         "court_x_ft",
         "court_y_ft",
         "on_court",
+        "call",
+        "distance_to_line_ft",
     ]
+
+
+def test_bounces_to_court_classifies_inside_outside_and_close_calls():
+    bounces = pd.DataFrame(
+        {
+            "x_px": [18.0, -2.0, 5.0, 4.0],
+            "y_px": [39.0, 39.0, 39.0, 39.0],
+        }
+    )
+
+    mapped = bounces_to_court(bounces, np.eye(3), band_ft=1.0)
+
+    assert mapped["call"].tolist() == ["in", "out", "close", "close"]
+    assert mapped["distance_to_line_ft"].tolist() == pytest.approx(
+        [13.5, -6.5, 0.5, -0.5]
+    )
+
+
+def test_bounces_to_court_court_type_changes_call_for_doubles_sideline():
+    bounces = pd.DataFrame({"x_px": [2.0], "y_px": [39.0]})
+
+    singles = bounces_to_court(bounces, np.eye(3), court_type="singles")
+    doubles = bounces_to_court(bounces, np.eye(3), court_type="doubles")
+
+    assert singles.loc[0, "call"] == "out"
+    assert doubles.loc[0, "call"] == "in"

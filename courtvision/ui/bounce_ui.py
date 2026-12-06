@@ -2,6 +2,7 @@
 
 import hashlib
 
+import cv2
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -12,7 +13,7 @@ from courtvision.ball_tracking import (
     clean_ball_track,
     detect_bounces,
 )
-from courtvision.calibration import draw_top_down_court
+from courtvision.calibration import court_to_diagram, draw_top_down_court
 
 
 _REQUIRED_COLUMNS = {
@@ -23,6 +24,8 @@ _REQUIRED_COLUMNS = {
     "center_y_px",
 }
 _RESULT_SIGNATURE_KEY = "bounce_result_signature"
+_CANDIDATES_KEY = "bounce_candidates"
+_RESULT_SETTINGS_KEY = "bounce_result_settings"
 
 
 def _result_signature(upload, homography: np.ndarray) -> tuple[str, str, str]:
@@ -47,13 +50,34 @@ def render_bounce_map() -> None:
     )
     if uploaded_file is None:
         st.session_state.pop("bounce_result", None)
+        st.session_state.pop(_CANDIDATES_KEY, None)
         st.session_state.pop(_RESULT_SIGNATURE_KEY, None)
+        st.session_state.pop(_RESULT_SETTINGS_KEY, None)
         return
+
+    court_type_label = st.selectbox(
+        "Court type",
+        ("Singles", "Doubles"),
+        key="bounce_court_type",
+    )
+    court_type = court_type_label.lower()
+    band_ft = st.slider(
+        "Close-call band (ft)",
+        min_value=0.25,
+        max_value=3.0,
+        value=1.0,
+        step=0.25,
+        key="bounce_band_ft",
+    )
 
     signature = _result_signature(uploaded_file, homography)
     if st.session_state.get(_RESULT_SIGNATURE_KEY) != signature:
+        st.session_state.pop(_CANDIDATES_KEY, None)
         st.session_state.pop("bounce_result", None)
+        st.session_state.pop(_RESULT_SETTINGS_KEY, None)
         st.session_state.pop(_RESULT_SIGNATURE_KEY, None)
+
+    if _CANDIDATES_KEY not in st.session_state:
         try:
             uploaded_file.seek(0)
             detections = pd.read_csv(uploaded_file)
@@ -89,13 +113,31 @@ def render_bounce_map() -> None:
         try:
             cleaned = clean_ball_track(detections, fps=fps)
             candidates = detect_bounces(cleaned)
-            result = bounces_to_court(candidates, homography)
+        except (KeyError, TypeError, ValueError) as error:
+            st.error(f"Could not detect ball bounces: {error}")
+            return
+
+        st.session_state[_CANDIDATES_KEY] = candidates
+        st.session_state[_RESULT_SIGNATURE_KEY] = signature
+
+    candidates = st.session_state[_CANDIDATES_KEY]
+    result_settings = (court_type, band_ft)
+    if (
+        "bounce_result" not in st.session_state
+        or st.session_state.get(_RESULT_SETTINGS_KEY) != result_settings
+    ):
+        try:
+            result = bounces_to_court(
+                candidates,
+                homography,
+                court_type=court_type,
+                band_ft=band_ft,
+            )
         except (KeyError, TypeError, ValueError) as error:
             st.error(f"Could not map ball bounces: {error}")
             return
-
         st.session_state["bounce_result"] = result
-        st.session_state[_RESULT_SIGNATURE_KEY] = signature
+        st.session_state[_RESULT_SETTINGS_KEY] = result_settings
 
     bounces = st.session_state.get("bounce_result")
     if bounces is None:
@@ -118,35 +160,80 @@ def render_bounce_map() -> None:
         plotted_bounces = bounces.loc[bounces["on_court"]]
 
     points = plotted_bounces[["court_x_ft", "court_y_ft"]].to_numpy(dtype=float)
+    calls = plotted_bounces["call"].to_numpy()
     court_image = draw_top_down_court(
+        None,
+        margin_x_ft=HEATMAP_MARGIN_X_FT,
+        margin_y_ft=HEATMAP_MARGIN_Y_FT,
+    )
+    diagram_points = court_to_diagram(
         points,
         margin_x_ft=HEATMAP_MARGIN_X_FT,
         margin_y_ft=HEATMAP_MARGIN_Y_FT,
     )
+    call_colors = {
+        "in": (0, 255, 0),
+        "close": (255, 220, 20),
+        "out": (255, 0, 0),
+    }
+    for (court_x, court_y), diagram_point, call in zip(
+        points,
+        diagram_points,
+        calls,
+    ):
+        if not np.isfinite((court_x, court_y)).all() or not (
+            -HEATMAP_MARGIN_X_FT
+            <= court_x
+            <= 36.0 + HEATMAP_MARGIN_X_FT
+            and -HEATMAP_MARGIN_Y_FT <= court_y <= 78.0
+        ):
+            continue
+        center = tuple(int(round(value)) for value in diagram_point)
+        cv2.circle(court_image, center, 8, (12, 19, 21), thickness=cv2.FILLED)
+        cv2.circle(
+            court_image,
+            center,
+            5,
+            call_colors[call],
+            thickness=cv2.FILLED,
+        )
     st.image(court_image, use_container_width=True)
 
     total_candidates = len(bounces)
     on_court_count = int(bounces["on_court"].sum())
-    metric_columns = st.columns(3)
-    metric_columns[0].metric("Total candidates", f"{total_candidates:,}")
-    metric_columns[1].metric("On court", f"{on_court_count:,}")
-    metric_columns[2].metric(
+    summary_columns = st.columns(3)
+    summary_columns[0].metric("Total candidates", f"{total_candidates:,}")
+    summary_columns[1].metric("On court", f"{on_court_count:,}")
+    summary_columns[2].metric(
         "Off court",
         f"{total_candidates - on_court_count:,}",
     )
+    call_columns = st.columns(3)
+    call_columns[0].metric("In", f"{int((bounces['call'] == 'in').sum()):,}")
+    call_columns[1].metric("Close", f"{int((bounces['call'] == 'close').sum()):,}")
+    call_columns[2].metric("Out", f"{int((bounces['call'] == 'out').sum()):,}")
 
     bounce_table = bounces[
-        ["time_sec", "court_x_ft", "court_y_ft", "on_court"]
+        [
+            "time_sec",
+            "court_x_ft",
+            "court_y_ft",
+            "on_court",
+            "call",
+            "distance_to_line_ft",
+        ]
     ].rename(
         columns={
             "time_sec": "Time (s)",
             "court_x_ft": "Court x (ft)",
             "court_y_ft": "Court y (ft)",
             "on_court": "On court",
+            "call": "Call",
+            "distance_to_line_ft": "Distance to line (ft)",
         }
     )
     st.dataframe(bounce_table, use_container_width=True)
     st.caption(
-        "Bounces near the baseline lines are not yet classified in or out; "
-        "accuracy is a few inches at best."
+        "Calls are estimates: calibration error is a few inches near the camera "
+        "and larger on the far side. Treat close calls as undecided."
     )
