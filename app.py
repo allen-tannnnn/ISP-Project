@@ -29,32 +29,52 @@ with st.sidebar:
     st.caption("Tennis video analysis")
 
 st.title("CourtVision AI")
-video_path, metadata, frame_index, frame_bgr, uploaded_clip = (
-    render_upload_and_scrubber()
-)
-if frame_bgr is not None:
-    homography = render_calibration(
-        video_path, frame_index, frame_bgr, uploaded_clip
-    )
+st.caption("How to use: upload, calibrate, analyze players, analyze ball.")
 
+video_path = metadata = frame_index = frame_bgr = uploaded_clip = None
+homography = None
+
+setup_tab, calibrate_tab, players_tab, ball_tab, developer_tools_tab = st.tabs(
+    ["Setup", "Calibrate", "Players", "Ball", "Developer tools"]
+)
+
+with setup_tab:
+    video_path, metadata, frame_index, frame_bgr, uploaded_clip = (
+        render_upload_and_scrubber()
+    )
+    if uploaded_clip is not None:
+        uploaded_clip.seek(0)
+        st.video(uploaded_clip)
+
+with calibrate_tab:
+    if frame_bgr is not None:
+        homography = render_calibration(
+            video_path, frame_index, frame_bgr, uploaded_clip
+        )
+    else:
+        st.info("Upload a clip first")
+
+with players_tab:
+    if homography is not None:
+        render_analyze_clip(video_path, homography)
+    else:
+        st.info("Calibrate first")
+    render_heatmap_section()
+
+with ball_tab:
+    if frame_bgr is not None:
+        render_ball_test(frame_bgr, frame_index)
+    else:
+        st.info("Upload a clip first")
+    render_bounce_map()
+
+with developer_tools_tab:
     if homography is not None:
         render_click_test(frame_bgr, homography)
-
         render_detection_test(
             frame_bgr,
             frame_index,
             st.session_state.get("calibration_homography"),
         )
-    render_ball_test(frame_bgr, frame_index)
-
-    if homography is not None:
-        render_analyze_clip(video_path, homography)
-
-if uploaded_clip is not None:
-    uploaded_clip.seek(0)
-    st.video(uploaded_clip)
-
-render_heatmap_section()
-
-
-render_bounce_map()
+    else:
+        st.info("Calibrate first")
