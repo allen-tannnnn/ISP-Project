@@ -1,0 +1,498 @@
+"""Render court-analysis annotations onto a video."""
+
+from __future__ import annotations
+
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Callable
+
+import cv2
+import numpy as np
+import pandas as pd
+
+
+_BALL_COLUMNS = ("frame_index", "x", "y", "status")
+_PLAYER_COLUMNS = ("frame_index", "side", "foot_x_px", "foot_y_px")
+_BOUNCE_COLUMNS = ("frame_index", "x_px", "y_px", "call")
+_BALL_COLOR = (0, 255, 255)
+_PLAYER_COLORS = {"near": (255, 128, 0), "far": (255, 0, 255)}
+_BOUNCE_COLORS = {
+    "in": (0, 255, 0),
+    "close": (0, 255, 255),
+    "out": (0, 0, 255),
+}
+
+
+def _number(name: str, value: float, *, allow_zero: bool = True) -> float:
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"{name} must be a finite number.") from error
+    if not np.isfinite(result) or result < 0 or (not allow_zero and result == 0):
+        requirement = "positive" if not allow_zero else "nonnegative"
+        raise ValueError(f"{name} must be a finite {requirement} number.")
+    return result
+
+
+def _validate_columns(
+    df: pd.DataFrame,
+    required: tuple[str, ...],
+    layer_name: str,
+) -> None:
+    missing = set(required).difference(df.columns)
+    if missing:
+        raise ValueError(
+            f"{layer_name} data is missing required columns: "
+            + ", ".join(sorted(missing))
+        )
+
+
+def _make_track(
+    frame_indices: np.ndarray,
+    x_values: np.ndarray,
+    y_values: np.ndarray,
+    valid: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    valid = np.asarray(valid, dtype=bool).copy()
+    finite_frames = np.isfinite(frame_indices)
+    valid &= finite_frames & np.isfinite(x_values) & np.isfinite(y_values)
+    invalid_frames = np.unique(frame_indices[finite_frames & ~valid])
+
+    order = np.argsort(frame_indices[valid], kind="stable")
+    frames = frame_indices[valid][order]
+    xs = x_values[valid][order]
+    ys = y_values[valid][order]
+    if frames.size:
+        keep = np.r_[frames[1:] != frames[:-1], True]
+        frames, xs, ys = frames[keep], xs[keep], ys[keep]
+        invalid_frames = invalid_frames[~np.isin(invalid_frames, frames)]
+    return frames, xs, ys, invalid_frames
+
+
+def _is_blocked(blocked_frames: np.ndarray, frame_index: float) -> bool:
+    position = int(np.searchsorted(blocked_frames, frame_index))
+    for candidate in (position - 1, position):
+        if (
+            0 <= candidate < len(blocked_frames)
+            and abs(blocked_frames[candidate] - frame_index) <= 1e-6
+        ):
+            return True
+    return False
+
+
+def _interpolate_position(
+    track: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    frame_index: float,
+    max_gap_frames: float,
+) -> tuple[float, float] | None:
+    frames, xs, ys, blocked_frames = track
+    if _is_blocked(blocked_frames, frame_index) or not len(frames):
+        return None
+
+    right = int(np.searchsorted(frames, frame_index, side="left"))
+    if right < len(frames) and abs(frames[right] - frame_index) <= 1e-6:
+        return float(xs[right]), float(ys[right])
+    if right == 0 or right == len(frames):
+        return None
+
+    left = right - 1
+    gap = frames[right] - frames[left]
+    if gap > max_gap_frames + 1e-9:
+        return None
+    fraction = (frame_index - frames[left]) / gap
+    return (
+        float(xs[left] + fraction * (xs[right] - xs[left])),
+        float(ys[left] + fraction * (ys[right] - ys[left])),
+    )
+
+
+def _ball_track(
+    ball_df: pd.DataFrame,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    _validate_columns(ball_df, _BALL_COLUMNS, "Ball")
+    frames = pd.to_numeric(ball_df["frame_index"], errors="coerce").to_numpy(
+        dtype=float,
+        na_value=np.nan,
+    )
+    xs = pd.to_numeric(ball_df["x"], errors="coerce").to_numpy(
+        dtype=float,
+        na_value=np.nan,
+    )
+    ys = pd.to_numeric(ball_df["y"], errors="coerce").to_numpy(
+        dtype=float,
+        na_value=np.nan,
+    )
+    statuses = ball_df["status"].fillna("missing").astype(str).str.lower()
+    valid_status = (
+        (statuses != "missing")
+        & ~statuses.str.startswith("rejected")
+    ).to_numpy()
+    return _make_track(frames, xs, ys, valid_status)
+
+
+def _player_tracks(
+    players_df: pd.DataFrame,
+) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    _validate_columns(players_df, _PLAYER_COLUMNS, "Player")
+    tracks = {}
+    sides = players_df["side"].fillna("").astype(str).str.lower()
+    for side in _PLAYER_COLORS:
+        side_rows = players_df.loc[sides == side]
+        frames = pd.to_numeric(
+            side_rows["frame_index"],
+            errors="coerce",
+        ).to_numpy(dtype=float, na_value=np.nan)
+        xs = pd.to_numeric(
+            side_rows["foot_x_px"],
+            errors="coerce",
+        ).to_numpy(dtype=float, na_value=np.nan)
+        ys = pd.to_numeric(
+            side_rows["foot_y_px"],
+            errors="coerce",
+        ).to_numpy(dtype=float, na_value=np.nan)
+        tracks[side] = _make_track(frames, xs, ys, np.ones(len(side_rows), dtype=bool))
+    return tracks
+
+
+def _bounce_events(bounces_df: pd.DataFrame) -> list[tuple[float, float, float, str]]:
+    _validate_columns(bounces_df, _BOUNCE_COLUMNS, "Bounce")
+    frames = pd.to_numeric(bounces_df["frame_index"], errors="coerce").to_numpy(
+        dtype=float,
+        na_value=np.nan,
+    )
+    xs = pd.to_numeric(bounces_df["x_px"], errors="coerce").to_numpy(
+        dtype=float,
+        na_value=np.nan,
+    )
+    ys = pd.to_numeric(bounces_df["y_px"], errors="coerce").to_numpy(
+        dtype=float,
+        na_value=np.nan,
+    )
+    calls = bounces_df["call"].fillna("").astype(str).str.lower().to_numpy()
+    valid = np.isfinite(frames) & np.isfinite(xs) & np.isfinite(ys)
+    return [
+        (float(frame), float(x), float(y), call)
+        for frame, x, y, call, is_valid in zip(frames, xs, ys, calls, valid)
+        if is_valid and call in _BOUNCE_COLORS
+    ]
+
+
+def _draw_faded_circle(
+    frame: np.ndarray,
+    center: tuple[int, int],
+    color: tuple[int, int, int],
+    radius: int,
+    brightness: float,
+) -> None:
+    overlay = frame.copy()
+    faded_color = tuple(round(channel * brightness) for channel in color)
+    cv2.circle(overlay, center, radius, faded_color, thickness=cv2.FILLED)
+    cv2.addWeighted(overlay, 0.9, frame, 0.1, 0, dst=frame)
+
+
+def render_overlay(
+    video_path,
+    out_path,
+    ball_df=None,
+    players_df=None,
+    bounces_df=None,
+    start_s=0.0,
+    end_s=None,
+    max_height=720,
+    trail_s=0.3,
+    bounce_hold_s=1.0,
+    progress_callback: Callable[[int, int], None] | None = None,
+) -> dict[str, object]:
+    """Render ball, player, and bounce annotations over a video segment."""
+    start_s = _number("start_s", start_s)
+    trail_s = _number("trail_s", trail_s)
+    bounce_hold_s = _number("bounce_hold_s", bounce_hold_s)
+    if (
+        isinstance(max_height, bool)
+        or not isinstance(max_height, (int, np.integer))
+        or max_height < 1
+    ):
+        raise ValueError("max_height must be a positive integer.")
+
+    input_path = Path(video_path)
+    output_path = Path(out_path)
+    try:
+        if input_path.resolve() == output_path.resolve():
+            raise ValueError("out_path must not overwrite the input video.")
+    except OSError:
+        pass
+
+    capture = cv2.VideoCapture(str(input_path))
+    writer = None
+    temporary_paths: list[Path] = []
+    try:
+        if not capture.isOpened():
+            raise ValueError(f"Could not open video: {input_path}")
+
+        fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
+        frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if (
+            not np.isfinite(fps)
+            or fps <= 0
+            or frame_count <= 0
+            or width <= 0
+            or height <= 0
+        ):
+            raise ValueError("Video has no readable frames or valid frame rate.")
+
+        duration_s = frame_count / fps
+        if end_s is None:
+            end_s = duration_s
+        else:
+            end_s = _number("end_s", end_s)
+        if end_s <= start_s or start_s >= duration_s or end_s > duration_s + 1e-9:
+            raise ValueError(
+                f"Invalid time range: expected 0 <= start < end <= "
+                f"{duration_s:.3f} seconds."
+            )
+        if end_s - start_s > 60.0:
+            raise ValueError("The requested overlay range cannot exceed 60 seconds.")
+
+        start_frame = int(math.ceil(start_s * fps - 1e-9))
+        end_frame = min(frame_count, int(math.ceil(end_s * fps - 1e-9)))
+        total_frames = end_frame - start_frame
+        if total_frames <= 0:
+            raise ValueError("The selected time range contains no video frames.")
+
+        ball_track = _ball_track(ball_df) if ball_df is not None else None
+        player_tracks = _player_tracks(players_df) if players_df is not None else None
+        bounce_events = _bounce_events(bounces_df) if bounces_df is not None else []
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_fd, raw_name = tempfile.mkstemp(
+            prefix=f".{output_path.stem}_",
+            suffix=".mp4",
+            dir=str(output_path.parent),
+        )
+        os.close(raw_fd)
+        raw_path = Path(raw_name)
+        temporary_paths.append(raw_path)
+
+        if not capture.set(cv2.CAP_PROP_POS_FRAMES, start_frame):
+            raise RuntimeError(f"Could not seek to frame {start_frame}.")
+
+        first_ok, first_frame = capture.read()
+        if not first_ok or first_frame is None:
+            raise RuntimeError(f"Could not read video frame {start_frame}.")
+
+        scale = min(1.0, max_height / float(first_frame.shape[0]))
+        output_width = max(1, int(round(first_frame.shape[1] * scale)))
+        output_height = max(1, int(round(first_frame.shape[0] * scale)))
+        writer = cv2.VideoWriter(
+            str(raw_path),
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            fps,
+            (output_width, output_height),
+        )
+        if not writer.isOpened():
+            raise RuntimeError(f"Could not create output video: {output_path}")
+
+        frames_written = 0
+        try:
+            frame = first_frame
+            for frame_index in range(start_frame, end_frame):
+                if frame_index != start_frame:
+                    ok, frame = capture.read()
+                    if not ok or frame is None:
+                        raise RuntimeError(
+                            f"Could not read video frame {frame_index}."
+                        )
+
+                if scale < 1.0:
+                    frame = cv2.resize(
+                        frame,
+                        (output_width, output_height),
+                        interpolation=cv2.INTER_AREA,
+                    )
+
+                if ball_track is not None:
+                    current_ball = _interpolate_position(
+                        ball_track,
+                        frame_index,
+                        0.2 * fps,
+                    )
+                    if current_ball is not None:
+                        if trail_s > 0:
+                            first_trail_frame = max(
+                                0,
+                                int(
+                                    math.ceil(
+                                        frame_index - trail_s * fps - 1e-9
+                                    )
+                                ),
+                            )
+                            for trail_frame in range(
+                                first_trail_frame,
+                                frame_index,
+                            ):
+                                position = _interpolate_position(
+                                    ball_track,
+                                    trail_frame,
+                                    0.2 * fps,
+                                )
+                                if position is None:
+                                    continue
+                                age_s = (frame_index - trail_frame) / fps
+                                brightness = max(0.08, 1.0 - age_s / trail_s)
+                                center = tuple(
+                                    int(round(value * scale)) for value in position
+                                )
+                                _draw_faded_circle(
+                                    frame,
+                                    center,
+                                    _BALL_COLOR,
+                                    max(1, int(round(2 * scale))),
+                                    brightness,
+                                )
+                        center = tuple(
+                            int(round(value * scale)) for value in current_ball
+                        )
+                        cv2.circle(
+                            frame,
+                            center,
+                            max(2, int(round(5 * scale))),
+                            _BALL_COLOR,
+                            thickness=cv2.FILLED,
+                        )
+
+                if player_tracks is not None:
+                    for side, track in player_tracks.items():
+                        position = _interpolate_position(
+                            track,
+                            frame_index,
+                            0.6 * fps,
+                        )
+                        if position is None:
+                            continue
+                        center = tuple(
+                            int(round(value * scale)) for value in position
+                        )
+                        cv2.circle(
+                            frame,
+                            center,
+                            max(4, int(round(9 * scale))),
+                            _PLAYER_COLORS[side],
+                            thickness=max(1, int(round(2 * scale))),
+                        )
+
+                for bounce_frame, x_value, y_value, call in bounce_events:
+                    age_frames = frame_index - bounce_frame
+                    if age_frames < 0 or age_frames >= bounce_hold_s * fps:
+                        continue
+                    center = (
+                        int(round(x_value * scale)),
+                        int(round(y_value * scale)),
+                    )
+                    color = _BOUNCE_COLORS[call]
+                    radius = max(2, int(round(6 * scale)))
+                    cv2.circle(
+                        frame,
+                        center,
+                        radius,
+                        color,
+                        thickness=cv2.FILLED,
+                    )
+                    cv2.putText(
+                        frame,
+                        call,
+                        (max(0, center[0] + radius + 2), max(12, center[1])),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        max(0.3, 0.4 * scale),
+                        color,
+                        max(1, int(round(scale))),
+                        cv2.LINE_AA,
+                    )
+
+                writer.write(frame)
+                frames_written += 1
+                if progress_callback is not None:
+                    progress_callback(frames_written, total_frames)
+        finally:
+            writer.release()
+            writer = None
+
+        if frames_written != total_frames:
+            raise RuntimeError(
+                f"Overlay render wrote {frames_written} of {total_frames} frames."
+            )
+        if not raw_path.is_file() or raw_path.stat().st_size == 0:
+            raise RuntimeError("The temporary overlay video was not written.")
+
+        warning = None
+        ffmpeg = shutil.which("ffmpeg")
+        final_temp_path = raw_path
+        if ffmpeg is not None:
+            encoded_fd, encoded_name = tempfile.mkstemp(
+                prefix=f".{output_path.stem}_h264_",
+                suffix=".mp4",
+                dir=str(output_path.parent),
+            )
+            os.close(encoded_fd)
+            encoded_path = Path(encoded_name)
+            temporary_paths.append(encoded_path)
+            command = [
+                ffmpeg,
+                "-y",
+                "-i",
+                str(raw_path),
+                "-an",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-vf",
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-movflags",
+                "+faststart",
+                str(encoded_path),
+            ]
+            try:
+                completed = subprocess.run(
+                    command,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+            except subprocess.TimeoutExpired as error:
+                raise RuntimeError("ffmpeg timed out while encoding the overlay.") from error
+            if (
+                completed.returncode != 0
+                or not encoded_path.is_file()
+                or encoded_path.stat().st_size == 0
+            ):
+                details = (completed.stderr or "").strip()
+                raise RuntimeError(
+                    "ffmpeg could not encode the overlay as H.264"
+                    + (f": {details[-500:]}" if details else ".")
+                )
+            final_temp_path = encoded_path
+        else:
+            warning = (
+                "ffmpeg was not found; the overlay was saved with mp4v and "
+                "may not play in all browsers."
+            )
+
+        os.replace(final_temp_path, output_path)
+        return {
+            "out_path": str(output_path),
+            "frames_written": frames_written,
+            "warning": warning,
+        }
+    finally:
+        if writer is not None:
+            writer.release()
+        capture.release()
+        for temporary_path in temporary_paths:
+            temporary_path.unlink(missing_ok=True)

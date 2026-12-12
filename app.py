@@ -16,6 +16,7 @@ from courtvision.ui.detection_ui import (
 from courtvision.ui.analysis_ui import render_analyze_clip
 from courtvision.ui.upload_ui import render_upload_and_scrubber
 from courtvision.ui.bounce_ui import render_bounce_map
+from courtvision.ui.overlay_ui import render_overlay_section
 from courtvision.ui.heatmap_ui import render_heatmap_section
 
 
@@ -67,6 +68,7 @@ with ball_tab:
     else:
         st.info("Upload a clip first")
     render_bounce_map()
+    render_overlay_section(video_path, homography)
 
 with developer_tools_tab:
     if homography is not None:
