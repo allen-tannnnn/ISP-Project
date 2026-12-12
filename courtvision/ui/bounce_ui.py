@@ -12,6 +12,7 @@ from courtvision.ball_tracking import (
     bounces_to_court,
     clean_ball_track,
     detect_bounces,
+    estimate_speeds,
 )
 from courtvision.calibration import court_to_diagram, draw_top_down_court
 
@@ -236,4 +237,53 @@ def render_bounce_map() -> None:
     st.caption(
         "Calls are estimates: calibration error is a few inches near the camera "
         "and larger on the far side. Treat close calls as undecided."
+    )
+
+    st.subheader("Speed estimates")
+    cross_net_only = st.checkbox(
+        "Only cross-net shots",
+        value=True,
+        key="speed_cross_net_only",
+    )
+    minimum_distance_ft = st.number_input(
+        "Minimum distance (ft)",
+        min_value=0.0,
+        value=20.0,
+        step=1.0,
+        key="speed_min_distance_ft",
+    )
+    speed_estimates = estimate_speeds(
+        bounces,
+        require_opposite_sides=cross_net_only,
+        min_distance_ft=minimum_distance_ft,
+    )
+    pair_counts = speed_estimates.attrs["pair_counts"]
+    st.caption(
+        f"{pair_counts['excluded']} of {pair_counts['total']} pairs excluded "
+        f"(same side: {pair_counts['same_side']}, "
+        f"too short: {pair_counts['too_short']}, "
+        f"too long in time: {pair_counts['too_long_in_time']}, "
+        f"off court: {pair_counts['off_court']})."
+    )
+    if speed_estimates.empty:
+        st.info("No pairs match the current filters.")
+    else:
+        speed_metrics = st.columns(2)
+        speed_metrics[0].metric(
+            "Median speed",
+            f"{speed_estimates['speed_mph'].median():.1f} mph",
+        )
+        speed_metrics[1].metric(
+            "Max speed",
+            f"{speed_estimates['speed_mph'].max():.1f} mph",
+        )
+    st.dataframe(
+        speed_estimates,
+        use_container_width=True,
+        key="bounce_speed_estimates",
+    )
+    st.caption(
+        "Estimated from the horizontal distance between consecutive bounces. "
+        "This ignores the ball's height and slows down after each bounce, so "
+        "true speeds are higher."
     )

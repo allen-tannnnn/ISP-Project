@@ -7,6 +7,7 @@ from courtvision.ball_tracking import (
     bounces_to_court,
     clean_ball_track,
     detect_bounces,
+    estimate_speeds,
     summarize_track,
 )
 
@@ -268,6 +269,126 @@ def test_bounces_to_court_classifies_inside_outside_and_close_calls():
     assert mapped["distance_to_line_ft"].tolist() == pytest.approx(
         [13.5, -6.5, 0.5, -0.5]
     )
+
+
+def _court_bounces(times, x_values, y_values, on_court=None):
+    count = len(times)
+    return pd.DataFrame(
+        {
+            "frame_index": range(count),
+            "time_sec": times,
+            "court_x_ft": x_values,
+            "court_y_ft": y_values,
+            "on_court": on_court if on_court is not None else [True] * count,
+        }
+    )
+
+
+def test_estimates_speed_from_horizontal_bounce_distance():
+    bounces = _court_bounces([1.0, 0.0], [60.0, 0.0], [0.0, 0.0])
+    original = bounces.copy(deep=True)
+
+    speeds = estimate_speeds(
+        bounces,
+        require_opposite_sides=False,
+        min_distance_ft=0,
+        max_dt_s=3.0,
+    )
+
+    assert speeds.loc[0, "speed_mph"] == pytest.approx(40.9, abs=0.1)
+    assert speeds.loc[0, "distance_ft"] == pytest.approx(60.0)
+    assert speeds.loc[0, "dt_s"] == pytest.approx(1.0)
+    assert speeds.loc[0, "start_frame"] == 1
+    assert speeds.loc[0, "end_frame"] == 0
+    assert speeds.loc[0, "kind"] == "bounce_to_bounce"
+    assert_frame_equal(bounces, original)
+
+
+def test_estimate_speeds_excludes_same_side_pairs_by_default():
+    bounces = _court_bounces([0.0, 1.0], [0.0, 30.0], [10.0, 20.0])
+
+    speeds = estimate_speeds(bounces)
+
+    assert speeds.empty
+    assert speeds.attrs["pair_counts"]["same_side"] == 1
+
+
+def test_estimate_speeds_keeps_opposite_side_pairs_by_default():
+    bounces = _court_bounces([0.0, 1.0], [0.0, 30.0], [38.0, 39.0])
+
+    speeds = estimate_speeds(bounces)
+
+    assert len(speeds) == 1
+    assert speeds.attrs["pair_counts"]["excluded"] == 0
+
+
+def test_estimate_speeds_skips_off_court_pairs():
+    bounces = _court_bounces(
+        [0.0, 1.0, 2.0],
+        [0.0, 10.0, 20.0],
+        [0.0, 0.0, 0.0],
+        [True, False, True],
+    )
+
+    speeds = estimate_speeds(bounces)
+
+    assert speeds.empty
+    assert speeds.attrs["pair_counts"]["off_court"] == 2
+
+
+def test_estimate_speeds_skips_time_gaps_of_three_seconds_or_more():
+    bounces = _court_bounces([0.0, 3.0], [0.0, 60.0], [0.0, 0.0])
+
+    speeds = estimate_speeds(bounces)
+
+    assert speeds.empty
+    assert speeds.attrs["pair_counts"]["too_long_in_time"] == 1
+
+
+def test_estimate_speeds_counts_exclusions_by_reason():
+    bounces = _court_bounces(
+        [0.0, 1.0, 1.5, 3.5, 4.0, 5.0],
+        [0.0, 30.0, 30.0, 31.0, 32.0, 33.0],
+        [0.0, 10.0, 50.0, 50.0, 51.0, 60.0],
+        [True, True, True, True, True, False],
+    )
+
+    speeds = estimate_speeds(bounces)
+
+    assert len(speeds) == 1
+    assert speeds.attrs["pair_counts"] == {
+        "total": 5,
+        "excluded": 4,
+        "same_side": 1,
+        "too_short": 1,
+        "too_long_in_time": 1,
+        "off_court": 1,
+    }
+
+
+def test_estimate_speeds_handles_empty_and_single_row_inputs():
+    columns = [
+        "frame_index",
+        "time_sec",
+        "court_x_ft",
+        "court_y_ft",
+        "on_court",
+    ]
+    empty = pd.DataFrame(columns=columns)
+    single = _court_bounces([0.0], [0.0], [0.0])
+    expected_columns = [
+        "start_frame",
+        "end_frame",
+        "dt_s",
+        "distance_ft",
+        "speed_mph",
+        "kind",
+    ]
+
+    for bounces in (empty, single):
+        speeds = estimate_speeds(bounces)
+        assert speeds.empty
+        assert speeds.columns.tolist() == expected_columns
 
 
 def test_bounces_to_court_court_type_changes_call_for_doubles_sideline():

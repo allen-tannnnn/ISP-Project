@@ -183,6 +183,120 @@ _BOUNCE_COLUMNS = [
 ]
 
 
+_SPEED_COLUMNS = [
+    "start_frame",
+    "end_frame",
+    "dt_s",
+    "distance_ft",
+    "speed_mph",
+    "kind",
+]
+
+
+def estimate_speeds(
+    bounces_df: pd.DataFrame,
+    fps_or_times=None,
+    require_opposite_sides: bool = True,
+    min_distance_ft: float = 20.0,
+    max_dt_s: float = 2.0,
+) -> pd.DataFrame:
+    """Estimate horizontal speed between consecutive on-court bounces."""
+    min_distance_ft = _finite_nonnegative("min_distance_ft", min_distance_ft)
+    max_dt_s = _finite_nonnegative("max_dt_s", max_dt_s)
+    pair_counts = {
+        "total": max(0, len(bounces_df) - 1),
+        "excluded": 0,
+        "same_side": 0,
+        "too_short": 0,
+        "too_long_in_time": 0,
+        "off_court": 0,
+    }
+    if len(bounces_df) < 2:
+        result = pd.DataFrame(columns=_SPEED_COLUMNS)
+        result.attrs["pair_counts"] = pair_counts
+        return result
+
+    ordered = bounces_df.copy(deep=True)
+    ordered["_speed_time_sec"] = pd.to_numeric(
+        ordered["time_sec"],
+        errors="coerce",
+    )
+    ordered = ordered.sort_values("_speed_time_sec", kind="stable")
+    frame_values = (
+        ordered["frame_index"].to_numpy()
+        if "frame_index" in ordered
+        else ordered.index.to_numpy()
+    )
+    times = ordered["_speed_time_sec"].to_numpy(dtype=float, na_value=np.nan)
+    x_values = pd.to_numeric(
+        ordered["court_x_ft"],
+        errors="coerce",
+    ).to_numpy(dtype=float, na_value=np.nan)
+    y_values = pd.to_numeric(
+        ordered["court_y_ft"],
+        errors="coerce",
+    ).to_numpy(dtype=float, na_value=np.nan)
+    on_court = ordered["on_court"].fillna(False).to_numpy(dtype=bool)
+
+    estimates = []
+    for index in range(len(ordered) - 1):
+        dt_s = times[index + 1] - times[index]
+        coordinates = (
+            x_values[index],
+            y_values[index],
+            x_values[index + 1],
+            y_values[index + 1],
+        )
+        if (
+            not on_court[index]
+            or not on_court[index + 1]
+            or not np.isfinite(coordinates).all()
+        ):
+            pair_counts["off_court"] += 1
+            continue
+        if (
+            not np.isfinite((times[index], times[index + 1])).all()
+            or dt_s <= 0
+            or dt_s >= max_dt_s
+        ):
+            pair_counts["too_long_in_time"] += 1
+            continue
+
+        distance_ft = float(
+            np.hypot(
+                x_values[index + 1] - x_values[index],
+                y_values[index + 1] - y_values[index],
+            )
+        )
+        if distance_ft < min_distance_ft:
+            pair_counts["too_short"] += 1
+            continue
+        if require_opposite_sides and (
+            (y_values[index] < 39.0) == (y_values[index + 1] < 39.0)
+        ):
+            pair_counts["same_side"] += 1
+            continue
+
+        estimates.append(
+            {
+                "start_frame": frame_values[index],
+                "end_frame": frame_values[index + 1],
+                "dt_s": dt_s,
+                "distance_ft": distance_ft,
+                "speed_mph": distance_ft / dt_s * 0.681818,
+                "kind": "bounce_to_bounce",
+            }
+        )
+
+    pair_counts["excluded"] = sum(
+        pair_counts[reason]
+        for reason in ("same_side", "too_short", "too_long_in_time", "off_court")
+    )
+    result = pd.DataFrame(estimates, columns=_SPEED_COLUMNS)
+    result.attrs["pair_counts"] = pair_counts
+    return result
+
+
 def detect_bounces(
     df: pd.DataFrame,
     min_drop_px: float = 25,
