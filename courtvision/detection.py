@@ -31,6 +31,49 @@ class BallDetection(TypedDict):
     confidence: float
 
 
+POSE_KEYPOINT_NAMES = (
+    "nose",
+    "left_eye",
+    "right_eye",
+    "left_ear",
+    "right_ear",
+    "left_shoulder",
+    "right_shoulder",
+    "left_elbow",
+    "right_elbow",
+    "left_wrist",
+    "right_wrist",
+    "left_hip",
+    "right_hip",
+    "left_knee",
+    "right_knee",
+    "left_ankle",
+    "right_ankle",
+)
+
+POSE_SKELETON_EDGES = (
+    ("left_ankle", "left_knee"),
+    ("left_knee", "left_hip"),
+    ("right_ankle", "right_knee"),
+    ("right_knee", "right_hip"),
+    ("left_hip", "right_hip"),
+    ("left_shoulder", "left_hip"),
+    ("right_shoulder", "right_hip"),
+    ("left_shoulder", "right_shoulder"),
+    ("left_shoulder", "left_elbow"),
+    ("right_shoulder", "right_elbow"),
+    ("left_elbow", "left_wrist"),
+    ("right_elbow", "right_wrist"),
+    ("left_eye", "right_eye"),
+    ("nose", "left_eye"),
+    ("nose", "right_eye"),
+    ("left_eye", "left_ear"),
+    ("right_eye", "right_ear"),
+    ("left_ear", "left_shoulder"),
+    ("right_ear", "right_shoulder"),
+)
+
+
 def _validate_margin(name: str, margin: float) -> float:
     try:
         value = float(margin)
@@ -170,6 +213,210 @@ class BallDetector:
                     "confidence": confidence,
                 }
         return best_detection
+
+
+class PoseDetector:
+    """Detect people and COCO pose keypoints in original frame pixels."""
+
+    def __init__(
+        self,
+        model_name: str = "yolov8n-pose.pt",
+        conf: float = 0.3,
+        imgsz: int = 960,
+    ):
+        try:
+            from ultralytics import YOLO
+        except ImportError as error:
+            raise RuntimeError(
+                "Pose detection requires the Ultralytics package."
+            ) from error
+
+        try:
+            self.model = YOLO(model_name)
+        except Exception as error:
+            raise RuntimeError(
+                f"Failed to load pose model {model_name!r}: {error}"
+            ) from error
+        self.conf = conf
+        self.imgsz = imgsz
+
+    def detect_poses(
+        self,
+        frame_bgr: np.ndarray,
+        conf: float | None = None,
+        imgsz: int | None = None,
+    ) -> list[dict]:
+        """Return each detected person's box and named pose keypoints."""
+        if (
+            not isinstance(frame_bgr, np.ndarray)
+            or frame_bgr.ndim != 3
+            or frame_bgr.shape[0] == 0
+            or frame_bgr.shape[1] == 0
+            or frame_bgr.shape[2] != 3
+        ):
+            raise ValueError("frame_bgr must be a non-empty BGR image.")
+
+        results = self.model.predict(
+            source=frame_bgr,
+            conf=self.conf if conf is None else conf,
+            imgsz=self.imgsz if imgsz is None else imgsz,
+            classes=[0],
+            device="cpu",
+            verbose=False,
+        )
+        detections = []
+        for result in results:
+            if result.keypoints is None or result.boxes is None:
+                continue
+
+            xy_values = result.keypoints.xy.tolist()
+            confidence_values = (
+                None
+                if result.keypoints.conf is None
+                else result.keypoints.conf.tolist()
+            )
+            for person_index, person_xy in enumerate(xy_values):
+                if person_index >= len(result.boxes):
+                    continue
+                person_confidences = (
+                    None
+                    if confidence_values is None
+                    else confidence_values[person_index]
+                )
+                keypoints = {}
+                for keypoint_index, name in enumerate(POSE_KEYPOINT_NAMES):
+                    x, y = person_xy[keypoint_index]
+                    keypoint_confidence = (
+                        0.0
+                        if person_confidences is None
+                        else float(person_confidences[keypoint_index])
+                    )
+                    keypoints[name] = (
+                        float(x),
+                        float(y),
+                        keypoint_confidence,
+                    )
+
+                box = result.boxes[person_index]
+                bbox = tuple(float(value) for value in box.xyxy[0].tolist())
+                detections.append(
+                    {
+                        "bbox": bbox,
+                        "confidence": float(box.conf[0]),
+                        "keypoints": keypoints,
+                    }
+                )
+        return detections
+
+
+def _pose_foot_point(pose: dict) -> tuple[tuple[float, float], str]:
+    keypoints = pose.get("keypoints") or {}
+    left_ankle = keypoints.get("left_ankle")
+    right_ankle = keypoints.get("right_ankle")
+    if (
+        left_ankle is not None
+        and right_ankle is not None
+        and len(left_ankle) >= 3
+        and len(right_ankle) >= 3
+        and float(left_ankle[2]) >= 0.3
+        and float(right_ankle[2]) >= 0.3
+    ):
+        return (
+            (
+                (float(left_ankle[0]) + float(right_ankle[0])) / 2.0,
+                (float(left_ankle[1]) + float(right_ankle[1])) / 2.0,
+            ),
+            "ankles",
+        )
+
+    x1, _y1, x2, y2 = (float(value) for value in pose["bbox"])
+    return ((x1 + x2) / 2.0, y2), "bbox"
+
+
+def classify_pose_players(
+    poses: Sequence[dict],
+    H: np.ndarray,
+    margin_x_ft: float = 4,
+    margin_y_ft: float = 25,
+    max_per_side: int = 1,
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """Classify poses as kept, excluded, or unprojectable on the court."""
+    margin_x_ft = _validate_margin("margin_x_ft", margin_x_ft)
+    margin_y_ft = _validate_margin("margin_y_ft", margin_y_ft)
+    if (
+        isinstance(max_per_side, bool)
+        or not isinstance(max_per_side, int)
+        or max_per_side < 0
+    ):
+        raise ValueError("max_per_side must be a nonnegative integer.")
+
+    candidates: dict[str, list[dict]] = {"near": [], "far": []}
+    excluded = []
+    skipped = []
+    for pose in poses:
+        foot_point, foot_source = _pose_foot_point(pose)
+        try:
+            court_point = pixel_to_court(H, foot_point)
+        except ValueError:
+            skipped_pose = dict(pose)
+            skipped_pose["foot_source"] = foot_source
+            skipped_pose["reason"] = "could not map pixel coordinates to court"
+            skipped.append(skipped_pose)
+            continue
+
+        court_x, court_y = float(court_point[0]), float(court_point[1])
+        side = "near" if court_y < 39 else "far"
+        classified_pose = {
+            **pose,
+            "court_x_ft": court_x,
+            "court_y_ft": court_y,
+            "side": side,
+            "foot_source": foot_source,
+        }
+        reason = None
+        if court_x < -margin_x_ft or court_x > 36.0 + margin_x_ft:
+            reason = "outside the sideline margin"
+        elif court_y < -margin_y_ft or court_y > 78.0 + margin_y_ft:
+            reason = "behind the baseline margin"
+        if reason is not None:
+            excluded.append({**classified_pose, "reason": reason})
+        else:
+            candidates[side].append(classified_pose)
+
+    kept = []
+    for side in ("near", "far"):
+        side_candidates = sorted(
+            candidates[side],
+            key=lambda pose: float(pose["confidence"]),
+            reverse=True,
+        )
+        kept.extend(side_candidates[:max_per_side])
+        excluded.extend(
+            {
+                **pose,
+                "reason": "lower confidence on the same side of the net",
+            }
+            for pose in side_candidates[max_per_side:]
+        )
+    return kept, excluded, skipped
+
+
+def select_pose_players(
+    poses: Sequence[dict],
+    H: np.ndarray,
+    margin_x_ft: float = 4,
+    margin_y_ft: float = 25,
+    max_per_side: int = 1,
+) -> list[dict]:
+    """Keep the highest-confidence mapped poses on each side of the net."""
+    kept, _excluded, _skipped = classify_pose_players(
+        poses,
+        H,
+        margin_x_ft=margin_x_ft,
+        margin_y_ft=margin_y_ft,
+        max_per_side=max_per_side,
+    )
+    return kept
 
 
 def filter_on_court(

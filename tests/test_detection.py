@@ -2,12 +2,16 @@ import numpy as np
 import pytest
 
 from courtvision.detection import (
+    POSE_KEYPOINT_NAMES,
     BallDetector,
     PlayerDetection,
+    PoseDetector,
     classify_detections,
+    classify_pose_players,
     filter_on_court,
     process_video,
     select_players,
+    select_pose_players,
 )
 from courtvision.video_io import VideoMeta
 
@@ -15,6 +19,113 @@ from courtvision.video_io import VideoMeta
 def test_ball_detector_raises_for_missing_model_path(tmp_path):
     with pytest.raises(RuntimeError, match="Ball model not found"):
         BallDetector(model_path=tmp_path / "missing.pt")
+
+
+class _FakePoseModel:
+    def __init__(self, result):
+        self.result = result
+
+    def predict(self, **_kwargs):
+        return [self.result]
+
+
+class _FakeBox:
+    xyxy = np.array([[10.0, 20.0, 30.0, 40.0]], dtype=np.float32)
+    conf = np.array([0.85], dtype=np.float32)
+
+
+class _FakeBoxes(list):
+    pass
+
+
+class _FakeKeypoints:
+    def __init__(self, xy, conf):
+        self.xy = xy
+        self.conf = conf
+
+
+class _FakePoseResult:
+    def __init__(self, keypoints, boxes):
+        self.keypoints = keypoints
+        self.boxes = boxes
+
+
+def _mock_pose_detector(keypoints, boxes):
+    detector = PoseDetector.__new__(PoseDetector)
+    detector.model = _FakePoseModel(_FakePoseResult(keypoints, boxes))
+    detector.conf = 0.3
+    detector.imgsz = 960
+    return detector
+
+
+def test_pose_detector_returns_empty_list_when_no_people():
+    detector = _mock_pose_detector(
+        _FakeKeypoints(
+            np.empty((0, len(POSE_KEYPOINT_NAMES), 2), dtype=np.float32),
+            np.empty((0, len(POSE_KEYPOINT_NAMES)), dtype=np.float32),
+        ),
+        _FakeBoxes(),
+    )
+
+    result = detector.detect_poses(np.zeros((48, 64, 3), dtype=np.uint8))
+
+    assert result == []
+
+
+def test_pose_detector_returns_float_keypoints_with_coco_names():
+    detector = _mock_pose_detector(
+        _FakeKeypoints(
+            np.arange(len(POSE_KEYPOINT_NAMES) * 2, dtype=np.float32).reshape(
+                1, len(POSE_KEYPOINT_NAMES), 2
+            ),
+            np.full((1, len(POSE_KEYPOINT_NAMES)), 0.75, dtype=np.float32),
+        ),
+        _FakeBoxes([_FakeBox()]),
+    )
+
+    result = detector.detect_poses(np.zeros((48, 64, 3), dtype=np.uint8))
+
+    assert POSE_KEYPOINT_NAMES == (
+        "nose",
+        "left_eye",
+        "right_eye",
+        "left_ear",
+        "right_ear",
+        "left_shoulder",
+        "right_shoulder",
+        "left_elbow",
+        "right_elbow",
+        "left_wrist",
+        "right_wrist",
+        "left_hip",
+        "right_hip",
+        "left_knee",
+        "right_knee",
+        "left_ankle",
+        "right_ankle",
+    )
+    assert list(result[0]["keypoints"]) == list(POSE_KEYPOINT_NAMES)
+    assert result[0]["keypoints"]["left_eye"] == (2.0, 3.0, 0.75)
+    assert isinstance(result[0]["keypoints"]["left_eye"][0], float)
+    assert result[0]["bbox"] == (10.0, 20.0, 30.0, 40.0)
+    assert result[0]["confidence"] == pytest.approx(0.85)
+
+
+def test_pose_detector_uses_zero_confidence_when_keypoint_conf_is_missing():
+    detector = _mock_pose_detector(
+        _FakeKeypoints(
+            np.zeros((1, len(POSE_KEYPOINT_NAMES), 2), dtype=np.float32),
+            None,
+        ),
+        _FakeBoxes([_FakeBox()]),
+    )
+
+    result = detector.detect_poses(np.zeros((48, 64, 3), dtype=np.uint8))
+
+    assert len(result) == 1
+    assert all(
+        keypoint[2] == 0.0 for keypoint in result[0]["keypoints"].values()
+    )
 
 
 HOMOGRAPHY = np.array(
@@ -33,6 +144,99 @@ def _detection_at_pixel(x: float, y: float) -> PlayerDetection:
         "confidence": 0.9,
         "foot_point": (x, y),
     }
+
+
+def _pose_at_court(
+    x: float,
+    y: float,
+    confidence: float = 0.9,
+) -> dict:
+    pixel_x = (x + 10.0) * 10.0
+    pixel_y = (y + 20.0) * 10.0
+    return {
+        "bbox": (
+            pixel_x - 5.0,
+            pixel_y - 10.0,
+            pixel_x + 5.0,
+            pixel_y,
+        ),
+        "confidence": confidence,
+        "keypoints": {},
+    }
+
+
+def test_select_pose_players_keeps_person_inside_court():
+    pose = _pose_at_court(18.0, 20.0)
+
+    kept = select_pose_players([pose], HOMOGRAPHY)
+
+    assert len(kept) == 1
+    assert kept[0]["court_x_ft"] == pytest.approx(18.0)
+    assert kept[0]["court_y_ft"] == pytest.approx(20.0)
+    assert kept[0]["side"] == "near"
+    assert "court_x_ft" not in pose
+
+
+def test_select_pose_players_drops_person_eight_feet_outside_sideline():
+    pose = _pose_at_court(-8.0, 20.0)
+
+    assert select_pose_players([pose], HOMOGRAPHY) == []
+
+
+def test_classify_pose_players_reports_outside_and_unmappable_people():
+    outside_pose = _pose_at_court(-8.0, 20.0)
+    unmappable_pose = _pose_at_court(18.0, 20.0)
+    unmappable_pose["bbox"] = (float("nan"), 0.0, float("nan"), 0.0)
+
+    kept, excluded, skipped = classify_pose_players(
+        [outside_pose, unmappable_pose],
+        HOMOGRAPHY,
+    )
+
+    assert not kept
+    assert excluded[0]["reason"] == "outside the sideline margin"
+    assert len(skipped) == 1
+    assert skipped[0]["reason"] == "could not map pixel coordinates to court"
+
+
+def test_select_pose_players_keeps_highest_confidence_on_same_side():
+    lower_confidence = _pose_at_court(18.0, 20.0, confidence=0.6)
+    higher_confidence = _pose_at_court(18.0, 30.0, confidence=0.9)
+
+    kept = select_pose_players(
+        [lower_confidence, higher_confidence],
+        HOMOGRAPHY,
+    )
+
+    assert len(kept) == 1
+    assert kept[0]["confidence"] == pytest.approx(0.9)
+    assert kept[0]["court_y_ft"] == pytest.approx(30.0)
+
+
+def test_select_pose_players_uses_ankle_midpoint_or_bbox_bottom():
+    ankle_pose = _pose_at_court(18.0, 20.0)
+    ankle_pose["keypoints"] = {
+        "left_ankle": (270.0, 550.0, 0.3),
+        "right_ankle": (290.0, 550.0, 0.8),
+    }
+    bbox_pose = _pose_at_court(18.0, 20.0, confidence=0.8)
+    bbox_pose["keypoints"] = {
+        "left_ankle": (270.0, 550.0, 0.29),
+        "right_ankle": (290.0, 550.0, 0.9),
+    }
+
+    kept = select_pose_players(
+        [ankle_pose, bbox_pose],
+        HOMOGRAPHY,
+        max_per_side=2,
+    )
+
+    ankle_result = next(pose for pose in kept if pose["foot_source"] == "ankles")
+    bbox_result = next(pose for pose in kept if pose["foot_source"] == "bbox")
+    assert ankle_result["court_x_ft"] == pytest.approx(18.0)
+    assert ankle_result["court_y_ft"] == pytest.approx(35.0)
+    assert bbox_result["court_x_ft"] == pytest.approx(18.0)
+    assert bbox_result["court_y_ft"] == pytest.approx(20.0)
 
 
 def test_filter_on_court_maps_foot_points_and_keeps_court_plus_margin():

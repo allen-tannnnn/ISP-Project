@@ -18,6 +18,7 @@ from courtvision.ui.upload_ui import render_upload_and_scrubber
 from courtvision.ui.bounce_ui import render_bounce_map
 from courtvision.ui.overlay_ui import render_overlay_section
 from courtvision.ui.heatmap_ui import render_heatmap_section
+from courtvision.ui.pose_ui import render_pose_test
 
 
 st.set_page_config(
@@ -80,3 +81,10 @@ with developer_tools_tab:
         )
     else:
         st.info("Calibrate first")
+
+    if frame_bgr is not None:
+        upload_signature = st.session_state.get("upload_signature")
+        if st.session_state.get("pose_clip_signature") != upload_signature:
+            st.session_state.pop("pose_result", None)
+            st.session_state["pose_clip_signature"] = upload_signature
+        render_pose_test(frame_bgr, frame_index)
