@@ -2,7 +2,6 @@
 
 import hashlib
 import io
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +24,7 @@ _BALL_COLUMNS = {
     "center_x_px",
     "center_y_px",
 }
+_OVERLAY_OUTPUT_PATH = Path(__file__).resolve().parents[2] / "data" / "overlay.mp4"
 
 
 def _read_ball_detections(uploaded_file) -> tuple[pd.DataFrame, str]:
@@ -78,10 +78,10 @@ def render_overlay_section(video_path, homography) -> None:
     if homography is None:
         st.info("Load a court homography before rendering an overlay.")
         missing_input = True
-    if missing_input:
-        return
     if video_path is None:
         st.info("Load a video before rendering an overlay.")
+        missing_input = True
+    if missing_input:
         return
 
     try:
@@ -174,13 +174,10 @@ def render_overlay_section(video_path, homography) -> None:
         def update_progress(done: int, total: int) -> None:
             progress_bar.progress(done / total if total else 0.0)
 
-        output_path = Path(tempfile.gettempdir()) / (
-            f"courtvision_overlay_{request_signature[:16]}.mp4"
-        )
         try:
             result = render_overlay(
                 video_path,
-                output_path,
+                _OVERLAY_OUTPUT_PATH,
                 ball_df=ball_track,
                 players_df=st.session_state.get("detections_df"),
                 bounces_df=bounces,
@@ -201,7 +198,6 @@ def render_overlay_section(video_path, homography) -> None:
     overlay_path = st.session_state.get("overlay_result")
     if (
         overlay_path is not None
-        and st.session_state.get("overlay_result_signature") == request_signature
         and Path(overlay_path).is_file()
     ):
         st.video(overlay_path)

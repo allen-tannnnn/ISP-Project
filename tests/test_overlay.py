@@ -163,7 +163,7 @@ def test_bounce_dot_holds_for_requested_duration(
 
 
 def test_none_layers_leave_copy_undrawn(synthetic_video, tmp_path):
-    output_path = tmp_path / "copy.mp4"
+    output_path = tmp_path / "overlay.mp4"
 
     result = render_overlay(
         synthetic_video,
@@ -177,6 +177,7 @@ def test_none_layers_leave_copy_undrawn(synthetic_video, tmp_path):
     assert result["frames_written"] == 10
     assert len(frames) == 10
     assert all(int(frame.max()) < 10 for frame in frames)
+    assert not list(tmp_path.glob(".overlay_*"))
 
 
 def test_missing_ffmpeg_returns_a_warning(
