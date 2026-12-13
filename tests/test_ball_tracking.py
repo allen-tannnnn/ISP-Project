@@ -7,9 +7,11 @@ from courtvision.ball_tracking import (
     bounces_to_court,
     clean_ball_track,
     detect_bounces,
+    detect_hits,
     estimate_speeds,
     summarize_track,
 )
+from courtvision.detection import POSE_KEYPOINT_NAMES
 
 
 def _track(times, centers, frame_step=1):
@@ -399,3 +401,174 @@ def test_bounces_to_court_court_type_changes_call_for_doubles_sideline():
 
     assert singles.loc[0, "call"] == "out"
     assert doubles.loc[0, "call"] == "in"
+
+
+def _hit_ball_track(times, turn_time=0.2):
+    return pd.DataFrame(
+        {
+            "frame_index": [round(time_sec * 100) for time_sec in times],
+            "time_sec": times,
+            "x": [100.0 - 100.0 * abs(time_sec - turn_time) for time_sec in times],
+            "y": [50.0] * len(times),
+            "status": ["detected"] * len(times),
+        }
+    )
+
+
+def _hit_pose_track(times, wrist_x=100.0, wrist_y=50.0):
+    rows = []
+    for time_sec in times:
+        row = {"time_sec": time_sec, "side": "near"}
+        points = {
+            "left_wrist": (wrist_x, wrist_y, 0.9),
+            "right_wrist": (wrist_x + 100.0, wrist_y, 0.9),
+            "left_shoulder": (100.0, 45.0, 0.9),
+            "right_shoulder": (100.0, 45.0, 0.9),
+            "left_hip": (100.0, 35.0, 0.9),
+            "right_hip": (100.0, 35.0, 0.9),
+        }
+        for name in POSE_KEYPOINT_NAMES:
+            x, y, confidence = points.get(name, (np.nan, np.nan, np.nan))
+            row[f"{name}_x"] = x
+            row[f"{name}_y"] = y
+            row[f"{name}_c"] = confidence
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def test_v_shaped_ball_path_near_wrist_is_a_hit_and_inputs_are_unchanged():
+    ball_df = _hit_ball_track([0.0, 0.1, 0.2, 0.3, 0.4])
+    pose_df = _hit_pose_track([0.0, 0.2, 0.4])
+    ball_df.index = [9, 3, 12, 4, 8]
+    pose_df.index = [7, 2, 10]
+    original_ball = ball_df.copy(deep=True)
+    original_pose = pose_df.copy(deep=True)
+
+    hits = detect_hits(ball_df, pose_df)
+
+    assert len(hits) == 1
+    assert hits.iloc[0]["frame_index"] == 20
+    assert hits.iloc[0]["time_sec"] == pytest.approx(0.2)
+    assert hits.iloc[0]["side"] == "near"
+    assert hits.iloc[0]["hitting_wrist"] == "left"
+    assert hits.iloc[0]["angle_deg"] > 170
+    assert hits.iloc[0]["wrist_dist_torso"] == pytest.approx(0.0)
+    assert_frame_equal(ball_df, original_ball)
+    assert_frame_equal(pose_df, original_pose)
+
+
+def test_same_v_shaped_path_far_from_both_wrists_is_not_a_hit():
+    ball_df = _hit_ball_track([0.0, 0.1, 0.2, 0.3, 0.4])
+    pose_df = _hit_pose_track([0.0, 0.2, 0.4], wrist_x=1000.0)
+
+    assert detect_hits(ball_df, pose_df).empty
+
+
+def test_hit_uses_closest_wrist_across_both_sides():
+    ball_df = _hit_ball_track([0.0, 0.1, 0.2, 0.3, 0.4])
+    near_pose = _hit_pose_track([0.0, 0.2, 0.4], wrist_x=108.0)
+    far_pose = _hit_pose_track([0.0, 0.2, 0.4], wrist_x=102.0)
+    far_pose["side"] = "far"
+    pose_df = pd.concat([near_pose, far_pose], ignore_index=True)
+
+    hits = detect_hits(ball_df, pose_df)
+
+    assert len(hits) == 1
+    assert hits.iloc[0]["side"] == "far"
+    assert hits.iloc[0]["hitting_wrist"] == "left"
+    assert hits.iloc[0]["wrist_dist_torso"] == pytest.approx(0.2)
+
+
+def test_hit_candidate_at_a_bounce_is_dropped():
+    ball_df = _hit_ball_track([0.0, 0.1, 0.2, 0.3, 0.4])
+    pose_df = _hit_pose_track([0.0, 0.2, 0.4])
+    bounces_df = pd.DataFrame({"time_sec": [0.2]})
+
+    assert detect_hits(ball_df, pose_df, bounces_df=bounces_df).empty
+
+
+def test_hit_is_skipped_when_pose_samples_are_too_far_apart():
+    ball_df = _hit_ball_track([0.0, 0.1, 0.2, 0.3, 0.4])
+    pose_df = _hit_pose_track([0.0, 0.4])
+
+    assert detect_hits(ball_df, pose_df).empty
+
+
+def test_hit_with_a_gap_over_one_tenth_second_is_skipped():
+    ball_df = _hit_ball_track([0.0, 0.1, 0.2, 0.4])
+    pose_df = _hit_pose_track([0.0, 0.2, 0.4])
+
+    assert detect_hits(
+        ball_df,
+        pose_df,
+        window_s=0.2,
+    ).empty
+
+
+def test_hit_detection_is_consistent_at_different_sampling_steps():
+    detections = []
+    for step in (0.1, 0.033):
+        times = np.arange(0.0, 0.6 + step / 2.0, step)
+        times = np.unique(np.append(times, 0.3))
+        ball_df = _hit_ball_track(times, turn_time=0.3)
+        pose_df = _hit_pose_track([0.0, 0.3, 0.6])
+
+        detections.append(detect_hits(ball_df, pose_df))
+
+    assert all(len(result) == 1 for result in detections)
+    assert all(result.iloc[0]["side"] == "near" for result in detections)
+    assert all(result.iloc[0]["hitting_wrist"] == "left" for result in detections)
+    assert all(
+        result.iloc[0]["time_sec"] == pytest.approx(0.3, abs=0.04)
+        for result in detections
+    )
+
+
+def test_empty_and_all_nan_hit_inputs_return_exact_empty_schema():
+    expected_columns = [
+        "frame_index",
+        "time_sec",
+        "side",
+        "hitting_wrist",
+        "ball_x_px",
+        "ball_y_px",
+        "angle_deg",
+        "wrist_dist_torso",
+    ]
+    empty_ball = pd.DataFrame()
+    empty_pose = pd.DataFrame()
+    all_nan_ball = pd.DataFrame(
+        {
+            "frame_index": [0, 1],
+            "time_sec": [0.0, 0.1],
+            "x": [np.nan, np.nan],
+            "y": [np.nan, np.nan],
+            "status": ["missing", "missing"],
+        }
+    )
+    pose_df = _hit_pose_track([0.0, 0.1])
+    all_nan_pose = pose_df.copy(deep=True)
+    for name in POSE_KEYPOINT_NAMES:
+        for suffix in ("x", "y", "c"):
+            all_nan_pose[f"{name}_{suffix}"] = np.nan
+
+    for result in (
+        detect_hits(empty_ball, empty_pose),
+        detect_hits(all_nan_ball, pose_df),
+        detect_hits(
+            _hit_ball_track([0.0, 0.1, 0.2, 0.3, 0.4]),
+            all_nan_pose,
+        ),
+    ):
+        assert result.empty
+        assert result.columns.tolist() == expected_columns
+
+
+def test_hit_detection_missing_columns_name_the_missing_fields():
+    ball_df = _hit_ball_track([0.0, 0.1, 0.2])
+    pose_df = _hit_pose_track([0.0, 0.2])
+
+    with pytest.raises(ValueError, match="x"):
+        detect_hits(ball_df.drop(columns=["x"]), pose_df)
+    with pytest.raises(ValueError, match="left_wrist_x"):
+        detect_hits(ball_df, pose_df.drop(columns=["left_wrist_x"]))

@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from courtvision.calibration import pixel_to_court
-
+from courtvision.detection import POSE_KEYPOINT_NAMES
 
 _STATUSES = (
     "detected",
@@ -12,6 +12,23 @@ _STATUSES = (
     "rejected_stationary",
     "interpolated",
     "missing",
+)
+
+_HIT_COLUMNS = [
+    "frame_index",
+    "time_sec",
+    "side",
+    "hitting_wrist",
+    "ball_x_px",
+    "ball_y_px",
+    "angle_deg",
+    "wrist_dist_torso",
+]
+_HIT_BALL_COLUMNS = ("frame_index", "time_sec", "x", "y", "status")
+_HIT_POSE_COLUMNS = ("time_sec", "side") + tuple(
+    f"{name}_{suffix}"
+    for name in POSE_KEYPOINT_NAMES
+    for suffix in ("x", "y", "c")
 )
 
 
@@ -458,6 +475,383 @@ def detect_bounces(
         for group in groups
     ]
     return pd.DataFrame(bounces, columns=_BOUNCE_COLUMNS)
+
+
+def _hit_empty_frame() -> pd.DataFrame:
+    return pd.DataFrame(columns=_HIT_COLUMNS)
+
+
+def _validate_hit_columns(
+    frame: pd.DataFrame,
+    required: tuple[str, ...],
+    label: str,
+) -> None:
+    missing = set(required).difference(frame.columns)
+    if missing:
+        raise ValueError(
+            f"{label} is missing required columns: "
+            + ", ".join(sorted(missing))
+        )
+
+
+def _nearest_sample(
+    times: np.ndarray,
+    target_time: float,
+    start: int,
+    stop: int,
+) -> int | None:
+    if start >= stop:
+        return None
+    insertion = int(np.searchsorted(times, target_time, side="left"))
+    candidates = [
+        index
+        for index in (insertion - 1, insertion)
+        if start <= index < stop
+    ]
+    if not candidates:
+        return None
+    return min(
+        candidates,
+        key=lambda index: (
+            abs(times[index] - target_time),
+            times[index],
+        ),
+    )
+
+
+def _window_has_small_gaps(times: np.ndarray) -> bool:
+    return len(times) >= 2 and bool(np.all(np.diff(times) <= 0.1 + 1e-12))
+
+
+def _pose_hit_tracks(
+    pose_df: pd.DataFrame,
+) -> dict[str, dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
+    sides = pose_df["side"].fillna("").astype(str).str.lower().to_numpy()
+    all_times = pd.to_numeric(
+        pose_df["time_sec"],
+        errors="coerce",
+    ).to_numpy(dtype=float, na_value=np.nan)
+    tracks = {}
+    for side in ("near", "far"):
+        row_positions = np.flatnonzero(
+            (sides == side) & np.isfinite(all_times)
+        )
+        order = np.argsort(all_times[row_positions], kind="stable")
+        row_positions = row_positions[order]
+        times = all_times[row_positions]
+        side_tracks = {}
+        for name in (
+            "left_wrist",
+            "right_wrist",
+            "left_shoulder",
+            "right_shoulder",
+            "left_hip",
+            "right_hip",
+        ):
+            values = []
+            for suffix in ("x", "y", "c"):
+                values.append(
+                    pd.to_numeric(
+                        pose_df[f"{name}_{suffix}"].iloc[row_positions],
+                        errors="coerce",
+                    ).to_numpy(dtype=float, na_value=np.nan)
+                )
+            side_tracks[name] = (
+                times,
+                values[0],
+                values[1],
+                values[2],
+            )
+        tracks[side] = side_tracks
+    return tracks
+
+
+def _interpolate_pose_keypoint(
+    track: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    time_sec: float,
+) -> tuple[float, float, float] | None:
+    times, xs, ys, confidences = track
+    if not len(times) or time_sec < times[0] or time_sec > times[-1]:
+        return None
+
+    right = int(np.searchsorted(times, time_sec, side="left"))
+    if right < len(times) and abs(times[right] - time_sec) <= 1e-9:
+        values = (xs[right], ys[right], confidences[right])
+        if np.isfinite(values).all():
+            return tuple(float(value) for value in values)
+        return None
+    if right == 0 or right == len(times):
+        return None
+
+    left = right - 1
+    gap = times[right] - times[left]
+    endpoints = (
+        xs[left],
+        ys[left],
+        confidences[left],
+        xs[right],
+        ys[right],
+        confidences[right],
+    )
+    if gap <= 0 or gap > 0.3 + 1e-12 or not np.isfinite(endpoints).all():
+        return None
+
+    fraction = (time_sec - times[left]) / gap
+    return tuple(
+        float(start + fraction * (end - start))
+        for start, end in (
+            (xs[left], xs[right]),
+            (ys[left], ys[right]),
+            (confidences[left], confidences[right]),
+        )
+    )
+
+
+def _hit_side_measurement(
+    tracks: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    time_sec: float,
+    ball_x: float,
+    ball_y: float,
+    max_wrist_dist_torso: float,
+) -> tuple[str, float, float] | None:
+    keypoints = {
+        name: _interpolate_pose_keypoint(track, time_sec)
+        for name, track in tracks.items()
+    }
+    torso_points = (
+        keypoints["left_shoulder"],
+        keypoints["right_shoulder"],
+        keypoints["left_hip"],
+        keypoints["right_hip"],
+    )
+    if any(point is None or point[2] < 0.3 for point in torso_points):
+        return None
+
+    left_shoulder, right_shoulder, left_hip, right_hip = torso_points
+    shoulder_midpoint = (
+        (left_shoulder[0] + right_shoulder[0]) / 2.0,
+        (left_shoulder[1] + right_shoulder[1]) / 2.0,
+    )
+    hip_midpoint = (
+        (left_hip[0] + right_hip[0]) / 2.0,
+        (left_hip[1] + right_hip[1]) / 2.0,
+    )
+    torso_length = float(
+        np.hypot(
+            shoulder_midpoint[0] - hip_midpoint[0],
+            shoulder_midpoint[1] - hip_midpoint[1],
+        )
+    )
+    if not np.isfinite(torso_length) or torso_length < 5.0:
+        return None
+
+    wrist_candidates = []
+    for wrist_name, label in (
+        ("left_wrist", "left"),
+        ("right_wrist", "right"),
+    ):
+        wrist = keypoints[wrist_name]
+        if wrist is None or wrist[2] < 0.3:
+            continue
+        distance = float(np.hypot(ball_x - wrist[0], ball_y - wrist[1]))
+        if np.isfinite(distance):
+            wrist_candidates.append((distance, label))
+    if not wrist_candidates:
+        return None
+
+    distance, wrist_label = min(wrist_candidates)
+    distance_ratio = distance / torso_length
+    if distance_ratio > max_wrist_dist_torso:
+        return None
+    return wrist_label, distance, distance_ratio
+
+
+def detect_hits(
+    ball_df: pd.DataFrame,
+    pose_df: pd.DataFrame,
+    bounces_df: pd.DataFrame | None = None,
+    angle_deg: float = 30,
+    window_s: float = 0.1,
+    max_wrist_dist_torso: float = 1.5,
+    min_gap_s: float = 0.4,
+) -> pd.DataFrame:
+    """Detect sharp ball direction changes close to a player's wrist."""
+    if (
+        ball_df is None
+        or pose_df is None
+        or ball_df.empty
+        or pose_df.empty
+    ):
+        return _hit_empty_frame()
+
+    angle_deg = _finite_nonnegative("angle_deg", angle_deg)
+    if angle_deg > 180:
+        raise ValueError("angle_deg must be between 0 and 180 degrees.")
+    window_s = _finite_nonnegative("window_s", window_s)
+    if window_s == 0:
+        raise ValueError("window_s must be a positive number.")
+    max_wrist_dist_torso = _finite_nonnegative(
+        "max_wrist_dist_torso",
+        max_wrist_dist_torso,
+    )
+    min_gap_s = _finite_nonnegative("min_gap_s", min_gap_s)
+
+    _validate_hit_columns(ball_df, _HIT_BALL_COLUMNS, "Ball data")
+    _validate_hit_columns(pose_df, _HIT_POSE_COLUMNS, "Pose data")
+
+    all_times = pd.to_numeric(
+        ball_df["time_sec"],
+        errors="coerce",
+    ).to_numpy(dtype=float, na_value=np.nan)
+    all_x = pd.to_numeric(
+        ball_df["x"],
+        errors="coerce",
+    ).to_numpy(dtype=float, na_value=np.nan)
+    all_y = pd.to_numeric(
+        ball_df["y"],
+        errors="coerce",
+    ).to_numpy(dtype=float, na_value=np.nan)
+    finite_positions = np.flatnonzero(
+        np.isfinite(all_times) & np.isfinite(all_x) & np.isfinite(all_y)
+    )
+    if not len(finite_positions):
+        return _hit_empty_frame()
+
+    order = np.argsort(all_times[finite_positions], kind="stable")
+    original_positions = finite_positions[order]
+    times = all_times[original_positions]
+    xs = all_x[original_positions]
+    ys = all_y[original_positions]
+    frame_indices = ball_df["frame_index"].to_numpy(copy=True)
+    pose_tracks = _pose_hit_tracks(pose_df)
+
+    bounce_times = np.array([], dtype=float)
+    if bounces_df is not None and not bounces_df.empty:
+        _validate_hit_columns(
+            bounces_df,
+            ("time_sec",),
+            "Bounce data",
+        )
+        bounce_times = pd.to_numeric(
+            bounces_df["time_sec"],
+            errors="coerce",
+        ).to_numpy(dtype=float, na_value=np.nan)
+        bounce_times = bounce_times[np.isfinite(bounce_times)]
+
+    candidates = []
+    for position, time_sec in enumerate(times):
+        if len(bounce_times) and np.any(np.abs(bounce_times - time_sec) <= 0.1 + 1e-12):
+            continue
+
+        before_stop = int(np.searchsorted(times, time_sec, side="left"))
+        after_start = int(np.searchsorted(times, time_sec, side="right"))
+        before_index = _nearest_sample(
+            times,
+            time_sec - window_s,
+            0,
+            before_stop,
+        )
+        after_index = _nearest_sample(
+            times,
+            time_sec + window_s,
+            after_start,
+            len(times),
+        )
+        if before_index is None or after_index is None:
+            continue
+        if (
+            abs(times[before_index] - (time_sec - window_s)) > 0.05 + 1e-12
+            or abs(times[after_index] - (time_sec + window_s)) > 0.05 + 1e-12
+        ):
+            continue
+
+        before_times = np.concatenate((times[before_index:before_stop], [time_sec]))
+        after_times = np.concatenate(
+            ([time_sec], times[after_start : after_index + 1])
+        )
+        if not _window_has_small_gaps(before_times) or not _window_has_small_gaps(
+            after_times
+        ):
+            continue
+
+        before_duration = time_sec - times[before_index]
+        after_duration = times[after_index] - time_sec
+        if before_duration <= 0 or after_duration <= 0:
+            continue
+        before_velocity = np.array(
+            [xs[position] - xs[before_index], ys[position] - ys[before_index]],
+            dtype=float,
+        ) / before_duration
+        after_velocity = np.array(
+            [xs[after_index] - xs[position], ys[after_index] - ys[position]],
+            dtype=float,
+        ) / after_duration
+        before_speed = float(np.hypot(*before_velocity))
+        after_speed = float(np.hypot(*after_velocity))
+        if (
+            not np.isfinite((before_speed, after_speed)).all()
+            or before_speed <= 30
+            or after_speed <= 30
+        ):
+            continue
+
+        dot = float(np.dot(before_velocity, after_velocity))
+        cross = abs(
+            float(
+                before_velocity[0] * after_velocity[1]
+                - before_velocity[1] * after_velocity[0]
+            )
+        )
+        angle = float(np.degrees(np.arctan2(cross, dot)))
+        if angle <= angle_deg:
+            continue
+
+        side_hits = []
+        for side in ("near", "far"):
+            measurement = _hit_side_measurement(
+                pose_tracks[side],
+                time_sec,
+                float(xs[position]),
+                float(ys[position]),
+                max_wrist_dist_torso,
+            )
+            if measurement is not None:
+                wrist_label, distance, distance_ratio = measurement
+                side_hits.append(
+                    (distance, side, wrist_label, distance_ratio)
+                )
+        if not side_hits:
+            continue
+
+        distance, side, wrist_label, distance_ratio = min(side_hits)
+        candidates.append(
+            {
+                "frame_index": frame_indices[original_positions[position]],
+                "time_sec": float(time_sec),
+                "side": side,
+                "hitting_wrist": wrist_label,
+                "ball_x_px": float(xs[position]),
+                "ball_y_px": float(ys[position]),
+                "angle_deg": angle,
+                "wrist_dist_torso": distance_ratio,
+            }
+        )
+
+    if not candidates:
+        return _hit_empty_frame()
+
+    candidates.sort(key=lambda candidate: candidate["time_sec"])
+    groups = []
+    for candidate in candidates:
+        if (
+            not groups
+            or candidate["time_sec"] - groups[-1][-1]["time_sec"] > min_gap_s
+        ):
+            groups.append([candidate])
+        else:
+            groups[-1].append(candidate)
+    merged = [max(group, key=lambda candidate: candidate["angle_deg"]) for group in groups]
+    return pd.DataFrame(merged, columns=_HIT_COLUMNS)
 
 
 def bounces_to_court(
