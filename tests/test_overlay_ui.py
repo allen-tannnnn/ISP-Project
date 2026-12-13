@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 
+from courtvision.detection import POSE_KEYPOINT_NAMES
 from courtvision.ui import overlay_ui
 
 
@@ -27,6 +28,22 @@ def test_overlay_result_survives_option_reruns(
     tmp_path,
     monkeypatch,
 ):
+    pose_columns = [
+        "frame_index",
+        "time_sec",
+        "side",
+        *[
+            column
+            for name in POSE_KEYPOINT_NAMES
+            for column in (f"{name}_x", f"{name}_y", f"{name}_c")
+        ],
+    ]
+    pose_csv_content = (
+        ",".join(pose_columns)
+        + "\n"
+        + ",".join(["0", "0.0", "near"] + ["10", "10", "0.9"] * 17)
+        + "\n"
+    ).encode("utf-8")
     session_state = {
         "load_ball_csv": SimpleNamespace(
             getvalue=lambda: (
@@ -34,6 +51,9 @@ def test_overlay_result_survives_option_reruns(
                 b"0,0.0,1,10,10\n"
                 b"1,0.1,1,20,20\n"
             )
+        ),
+        "overlay_pose_csv": SimpleNamespace(
+            getvalue=lambda: pose_csv_content
         ),
         "video_metadata": SimpleNamespace(fps=10.0, duration_sec=1.0),
         "bounce_result": pd.DataFrame(
@@ -56,6 +76,14 @@ def test_overlay_result_survives_option_reruns(
         @staticmethod
         def info(_message):
             return None
+
+        @staticmethod
+        def file_uploader(_label, **kwargs):
+            return session_state.get(kwargs["key"])
+
+        @staticmethod
+        def checkbox(_label, **kwargs):
+            return bool(session_state.get(kwargs["key"], False))
 
         @staticmethod
         def error(message):
@@ -117,9 +145,126 @@ def test_overlay_result_survives_option_reruns(
     assert warning_messages == ["ffmpeg unavailable"]
     assert not error_messages
     assert render_calls[0][1]["ball_df"] is session_state["overlay_ball_track"]
+    assert session_state["overlay_show_pose"] is True
+    assert render_calls[0][1]["pose_df"] is session_state["overlay_pose_df"]
 
     widget_values["overlay_start_s"] = 0.1
     overlay_ui.render_overlay_section("input.mp4", np.eye(3))
 
     assert video_calls == [result_path, result_path]
     assert len(render_calls) == 1
+
+
+def test_pose_csv_upload_reports_missing_columns_and_uses_widget_keys(
+    monkeypatch,
+):
+    session_state = {
+        "overlay_pose_csv": SimpleNamespace(
+            getvalue=lambda: b"frame_index,time_sec,side,unused\n0,0.0,near,1\n"
+        )
+    }
+    errors = []
+    infos = []
+    widget_keys = []
+
+    class FakeStreamlit:
+        def __init__(self):
+            self.session_state = session_state
+
+        @staticmethod
+        def subheader(_label):
+            return None
+
+        @staticmethod
+        def file_uploader(_label, **kwargs):
+            widget_keys.append(kwargs["key"])
+            return session_state.get(kwargs["key"])
+
+        @staticmethod
+        def checkbox(_label, **kwargs):
+            widget_keys.append(kwargs["key"])
+            return session_state[kwargs["key"]]
+
+        @staticmethod
+        def error(message):
+            errors.append(message)
+
+        @staticmethod
+        def info(message):
+            infos.append(message)
+
+    monkeypatch.setattr(overlay_ui, "st", FakeStreamlit())
+
+    overlay_ui.render_overlay_section(None, None)
+
+    assert widget_keys == ["overlay_pose_csv", "overlay_show_pose"]
+    assert session_state["overlay_show_pose"] is True
+    assert any("missing required columns" in message for message in errors)
+    assert not any("Show pose is on" in message for message in infos)
+
+
+def test_pose_checkbox_without_csv_shows_info(monkeypatch):
+    session_state = {"overlay_show_pose": True}
+    infos = []
+
+    class FakeStreamlit:
+        def __init__(self):
+            self.session_state = session_state
+
+        @staticmethod
+        def subheader(_label):
+            return None
+
+        @staticmethod
+        def file_uploader(_label, **_kwargs):
+            return None
+
+        @staticmethod
+        def checkbox(_label, **kwargs):
+            return session_state[kwargs["key"]]
+
+        @staticmethod
+        def info(message):
+            infos.append(message)
+
+        @staticmethod
+        def error(_message):
+            return None
+
+    monkeypatch.setattr(overlay_ui, "st", FakeStreamlit())
+
+    overlay_ui.render_overlay_section(None, None)
+
+    assert any("no pose CSV is loaded" in message for message in infos)
+
+
+def test_pose_csv_dataframe_is_cached_by_content_signature(monkeypatch):
+    columns = [
+        "frame_index",
+        "time_sec",
+        "side",
+        *[
+            column
+            for name in POSE_KEYPOINT_NAMES
+            for column in (f"{name}_x", f"{name}_y", f"{name}_c")
+        ],
+    ]
+    session_state = {}
+    fake_streamlit = SimpleNamespace(session_state=session_state)
+    monkeypatch.setattr(overlay_ui, "st", fake_streamlit)
+    calls = []
+    original_read_csv = pd.read_csv
+
+    def record_read_csv(*args, **kwargs):
+        calls.append(None)
+        return original_read_csv(*args, **kwargs)
+
+    monkeypatch.setattr(overlay_ui.pd, "read_csv", record_read_csv)
+    content = ",".join(columns).encode("utf-8")
+    signature = "same-file"
+
+    first = overlay_ui._read_pose_detections(content, signature)
+    second = overlay_ui._read_pose_detections(content, signature)
+
+    assert first is second
+    assert len(calls) == 1

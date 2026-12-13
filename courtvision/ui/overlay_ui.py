@@ -13,9 +13,8 @@ from courtvision.ball_tracking import (
     clean_ball_track,
     detect_bounces,
 )
-from courtvision.overlay import render_overlay
+from courtvision.overlay import render_overlay, validate_pose_df
 from courtvision.video_io import VideoReadError, open_video
-
 
 _BALL_COLUMNS = {
     "frame_index",
@@ -57,6 +56,47 @@ def _read_ball_detections(uploaded_file) -> tuple[pd.DataFrame, str]:
     return detections, signature
 
 
+def _read_pose_detections(
+    content: bytes,
+    signature: str,
+) -> pd.DataFrame:
+    if (
+        st.session_state.get("overlay_pose_csv_signature") == signature
+    ):
+        cached_error = st.session_state.get("overlay_pose_csv_error")
+        if cached_error is not None:
+            raise ValueError(cached_error)
+        cached_pose_df = st.session_state.get("overlay_pose_df")
+        if cached_pose_df is not None:
+            return cached_pose_df
+
+    try:
+        pose_df = pd.read_csv(io.BytesIO(content))
+    except (
+        pd.errors.EmptyDataError,
+        pd.errors.ParserError,
+        UnicodeDecodeError,
+    ) as error:
+        message = f"Could not read pose CSV: {error}"
+        st.session_state.pop("overlay_pose_df", None)
+        st.session_state["overlay_pose_csv_signature"] = signature
+        st.session_state["overlay_pose_csv_error"] = message
+        raise ValueError(message) from error
+
+    try:
+        validate_pose_df(pose_df)
+    except ValueError as error:
+        st.session_state.pop("overlay_pose_df", None)
+        st.session_state["overlay_pose_csv_signature"] = signature
+        st.session_state["overlay_pose_csv_error"] = str(error)
+        raise
+
+    st.session_state["overlay_pose_df"] = pose_df
+    st.session_state["overlay_pose_csv_signature"] = signature
+    st.session_state.pop("overlay_pose_csv_error", None)
+    return pose_df
+
+
 def _get_video_fps(video_path: str) -> tuple[float, float]:
     metadata = st.session_state.get("video_metadata")
     if metadata is not None:
@@ -70,6 +110,44 @@ def _get_video_fps(video_path: str) -> tuple[float, float]:
 def render_overlay_section(video_path, homography) -> None:
     """Render a configurable annotated clip in the Ball tab."""
     st.subheader("Annotated overlay")
+    uploaded_pose_file = st.file_uploader(
+        "Pose detections CSV",
+        type=["csv"],
+        key="overlay_pose_csv",
+    )
+    pose_content = (
+        uploaded_pose_file.getvalue()
+        if uploaded_pose_file is not None
+        else None
+    )
+    pose_signature = (
+        hashlib.sha256(pose_content).hexdigest()
+        if pose_content is not None
+        else None
+    )
+    previous_pose_signature = st.session_state.get(
+        "overlay_pose_widget_signature"
+    )
+    if pose_signature != previous_pose_signature:
+        if pose_signature is not None:
+            st.session_state["overlay_show_pose"] = True
+        st.session_state["overlay_pose_widget_signature"] = pose_signature
+    if "overlay_show_pose" not in st.session_state:
+        st.session_state["overlay_show_pose"] = False
+    show_pose = st.checkbox(
+        "Show pose",
+        key="overlay_show_pose",
+    )
+
+    pose_df = None
+    if pose_content is not None:
+        try:
+            pose_df = _read_pose_detections(pose_content, pose_signature)
+        except ValueError as error:
+            st.error(f"Could not prepare pose data: {error}")
+    elif show_pose:
+        st.info("Show pose is on, but no pose CSV is loaded.")
+
     uploaded_file = st.session_state.get("load_ball_csv")
     missing_input = False
     if uploaded_file is None:
@@ -162,7 +240,8 @@ def render_overlay_section(video_path, homography) -> None:
         st.error("Overlay ranges cannot exceed 60 seconds.")
 
     request_signature = hashlib.sha256(
-        f"{video_signature}|{start_s:.6f}|{end_s:.6f}".encode("utf-8")
+        f"{video_signature}|{start_s:.6f}|{end_s:.6f}|"
+        f"{pose_signature if show_pose else ''}".encode("utf-8")
     ).hexdigest()
     if st.button(
         "Render overlay",
@@ -183,6 +262,7 @@ def render_overlay_section(video_path, homography) -> None:
                 bounces_df=bounces,
                 start_s=start_s,
                 end_s=end_s,
+                pose_df=pose_df if show_pose else None,
                 progress_callback=update_progress,
             )
         except (OSError, RuntimeError, TypeError, ValueError) as error:

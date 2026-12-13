@@ -3,6 +3,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from courtvision.detection import POSE_KEYPOINT_NAMES
 from courtvision.overlay import render_overlay
 
 
@@ -39,6 +40,23 @@ def _read_frames(path):
         return frames
     finally:
         capture.release()
+
+
+def _pose_df(samples):
+    rows = []
+    for time_s, side, points in samples:
+        row = {
+            "frame_index": round(time_s * 10),
+            "time_sec": time_s,
+            "side": side,
+        }
+        for name in POSE_KEYPOINT_NAMES:
+            x, y, confidence = points.get(name, (np.nan, np.nan, np.nan))
+            row[f"{name}_x"] = x
+            row[f"{name}_y"] = y
+            row[f"{name}_c"] = confidence
+        rows.append(row)
+    return pd.DataFrame(rows)
 
 
 def test_overlay_writes_expected_frames_and_scaled_size(
@@ -200,4 +218,161 @@ def test_overlay_rejects_invalid_time_range(synthetic_video, tmp_path):
             start_s=0.5,
             end_s=0.2,
         )
+
+
+def test_pose_interpolation_draws_at_expected_pixel_and_interpolates_confidence(
+    synthetic_video,
+    tmp_path,
+    monkeypatch,
+):
+    circles = []
+    original_circle = cv2.circle
+
+    def record_circle(frame, center, radius, color, *args, **kwargs):
+        circles.append((center, color))
+        return original_circle(frame, center, radius, color, *args, **kwargs)
+
+    monkeypatch.setattr("courtvision.overlay.cv2.circle", record_circle)
+    pose_df = _pose_df(
+        [
+            (0.0, "near", {"nose": (20.0, 20.0, 0.2)}),
+            (0.2, "near", {"nose": (40.0, 20.0, 0.4)}),
+        ]
+    )
+
+    render_overlay(
+        synthetic_video,
+        tmp_path / "pose_interpolated.mp4",
+        pose_df=pose_df,
+    )
+
+    assert ((30, 20), (255, 0, 0)) in circles
+
+
+def test_pose_gap_over_point_three_seconds_is_not_drawn(
+    synthetic_video,
+    tmp_path,
+    monkeypatch,
+):
+    circles = []
+    original_circle = cv2.circle
+
+    def record_circle(frame, center, radius, color, *args, **kwargs):
+        circles.append(center)
+        return original_circle(frame, center, radius, color, *args, **kwargs)
+
+    monkeypatch.setattr("courtvision.overlay.cv2.circle", record_circle)
+    pose_df = _pose_df(
+        [
+            (0.0, "near", {"nose": (20.0, 20.0, 0.9)}),
+            (0.4, "near", {"nose": (40.0, 20.0, 0.9)}),
+        ]
+    )
+
+    render_overlay(
+        synthetic_video,
+        tmp_path / "pose_long_gap.mp4",
+        pose_df=pose_df,
+    )
+
+    assert set(circles) == {(20, 20), (40, 20)}
+
+
+def test_pose_low_confidence_keypoint_and_limb_are_skipped(
+    synthetic_video,
+    tmp_path,
+    monkeypatch,
+):
+    circles = []
+    lines = []
+    original_circle = cv2.circle
+    original_line = cv2.line
+
+    def record_circle(frame, center, radius, color, *args, **kwargs):
+        circles.append(center)
+        return original_circle(frame, center, radius, color, *args, **kwargs)
+
+    def record_line(frame, start, end, color, *args, **kwargs):
+        lines.append((start, end))
+        return original_line(frame, start, end, color, *args, **kwargs)
+
+    monkeypatch.setattr("courtvision.overlay.cv2.circle", record_circle)
+    monkeypatch.setattr("courtvision.overlay.cv2.line", record_line)
+    pose_df = _pose_df(
+        [
+            (
+                0.0,
+                "near",
+                {
+                    "nose": (20.0, 20.0, 0.29),
+                    "left_eye": (25.0, 20.0, 0.9),
+                },
+            )
+        ]
+    )
+
+    render_overlay(
+        synthetic_video,
+        tmp_path / "pose_low_confidence.mp4",
+        pose_df=pose_df,
+    )
+
+    assert circles == [(25, 20)]
+    assert not lines
+
+
+def test_pose_coordinates_use_frame_downscale_factor(
+    synthetic_video,
+    tmp_path,
+    monkeypatch,
+):
+    circles = []
+    original_circle = cv2.circle
+
+    def record_circle(frame, center, radius, color, *args, **kwargs):
+        circles.append((center, color))
+        return original_circle(frame, center, radius, color, *args, **kwargs)
+
+    monkeypatch.setattr("courtvision.overlay.cv2.circle", record_circle)
+    pose_df = _pose_df(
+        [(0.0, "far", {"nose": (40.0, 20.0, 0.9)})]
+    )
+
+    render_overlay(
+        synthetic_video,
+        tmp_path / "pose_scaled.mp4",
+        max_height=24,
+        pose_df=pose_df,
+    )
+
+    assert circles == [((20, 10), (0, 0, 255))]
+
+
+def test_none_and_empty_pose_data_preserve_output(
+    synthetic_video,
+    tmp_path,
+):
+    without_pose = tmp_path / "without_pose.mp4"
+    empty_pose = tmp_path / "empty_pose.mp4"
+    render_overlay(synthetic_video, without_pose, pose_df=None)
+    render_overlay(
+        synthetic_video,
+        empty_pose,
+        pose_df=pd.DataFrame(),
+    )
+
+    without_frames = _read_frames(without_pose)
+    empty_frames = _read_frames(empty_pose)
+    assert len(without_frames) == len(empty_frames)
+    assert all(
+        np.array_equal(without, empty)
+        for without, empty in zip(without_frames, empty_frames)
+    )
+
+
+def test_pose_csv_validation_names_missing_columns():
+    from courtvision.overlay import validate_pose_df
+
+    with pytest.raises(ValueError, match="left_ankle_x"):
+        validate_pose_df(pd.DataFrame([{"frame_index": 0}]))
 

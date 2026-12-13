@@ -14,12 +14,20 @@ import cv2
 import numpy as np
 import pandas as pd
 
+from courtvision.detection import POSE_KEYPOINT_NAMES, POSE_SKELETON_EDGES
 
 _BALL_COLUMNS = ("frame_index", "x", "y", "status")
 _PLAYER_COLUMNS = ("frame_index", "side", "foot_x_px", "foot_y_px")
 _BOUNCE_COLUMNS = ("frame_index", "x_px", "y_px", "call")
+_POSE_BASE_COLUMNS = ("frame_index", "time_sec", "side")
+_POSE_COLUMNS = _POSE_BASE_COLUMNS + tuple(
+    column
+    for name in POSE_KEYPOINT_NAMES
+    for column in (f"{name}_x", f"{name}_y", f"{name}_c")
+)
 _BALL_COLOR = (0, 255, 255)
 _PLAYER_COLORS = {"near": (255, 128, 0), "far": (255, 0, 255)}
+_POSE_COLORS = {"near": (255, 0, 0), "far": (0, 0, 255)}
 _BOUNCE_COLORS = {
     "in": (0, 255, 0),
     "close": (0, 255, 255),
@@ -49,6 +57,97 @@ def _validate_columns(
             f"{layer_name} data is missing required columns: "
             + ", ".join(sorted(missing))
         )
+
+
+def validate_pose_df(pose_df: pd.DataFrame) -> None:
+    """Validate the pose CSV schema without modifying the input frame."""
+    _validate_columns(pose_df, _POSE_COLUMNS, "Pose CSV")
+
+
+def _pose_tracks(
+    pose_df: pd.DataFrame,
+) -> dict[str, dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
+    validate_pose_df(pose_df)
+    if pose_df.empty:
+        return {}
+
+    sides = pose_df["side"].fillna("").astype(str).str.lower().to_numpy()
+    all_times = pd.to_numeric(
+        pose_df["time_sec"],
+        errors="coerce",
+    ).to_numpy(dtype=float, na_value=np.nan)
+    tracks = {}
+    for side in _POSE_COLORS:
+        side_mask = sides == side
+        times = all_times[side_mask]
+        finite_times = np.isfinite(times)
+        times = times[finite_times]
+        order = np.argsort(times, kind="stable")
+        side_tracks = {}
+        for name in POSE_KEYPOINT_NAMES:
+            values = []
+            for suffix in ("x", "y", "c"):
+                column = f"{name}_{suffix}"
+                side_values = pd.to_numeric(
+                    pose_df.loc[side_mask, column],
+                    errors="coerce",
+                ).to_numpy(dtype=float, na_value=np.nan)
+                values.append(side_values[finite_times][order])
+            side_tracks[name] = (
+                times[order],
+                values[0],
+                values[1],
+                values[2],
+            )
+        tracks[side] = side_tracks
+    return tracks
+
+
+def _interpolate_pose_keypoint(
+    track: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    time_s: float,
+) -> tuple[float, float, float] | None:
+    times, xs, ys, confidences = track
+    if (
+        not len(times)
+        or time_s < times[0]
+        or time_s > times[-1]
+    ):
+        return None
+
+    right = int(np.searchsorted(times, time_s, side="left"))
+    if right < len(times) and abs(times[right] - time_s) <= 1e-9:
+        values = (xs[right], ys[right], confidences[right])
+        if np.isfinite(values).all():
+            return tuple(float(value) for value in values)
+        return None
+    if right == 0 or right == len(times):
+        return None
+
+    left = right - 1
+    gap = times[right] - times[left]
+    if gap <= 0 or gap > 0.3 + 1e-9:
+        return None
+    endpoints = (
+        xs[left],
+        ys[left],
+        confidences[left],
+        xs[right],
+        ys[right],
+        confidences[right],
+    )
+    if not np.isfinite(endpoints).all():
+        return None
+
+    fraction = (time_s - times[left]) / gap
+    return tuple(
+        float(start + fraction * (end - start))
+        for start, end in (
+            (xs[left], xs[right]),
+            (ys[left], ys[right]),
+            (confidences[left], confidences[right]),
+        )
+    )
 
 
 def _make_track(
@@ -206,8 +305,9 @@ def render_overlay(
     trail_s=0.3,
     bounce_hold_s=1.0,
     progress_callback: Callable[[int, int], None] | None = None,
+    pose_df: pd.DataFrame | None = None,
 ) -> dict[str, object]:
-    """Render ball, player, and bounce annotations over a video segment."""
+    """Render ball, player, bounce, and optional pose annotations."""
     start_s = _number("start_s", start_s)
     trail_s = _number("trail_s", trail_s)
     bounce_hold_s = _number("bounce_hold_s", bounce_hold_s)
@@ -267,6 +367,11 @@ def render_overlay(
 
         ball_track = _ball_track(ball_df) if ball_df is not None else None
         player_tracks = _player_tracks(players_df) if players_df is not None else None
+        pose_tracks = (
+            _pose_tracks(pose_df)
+            if pose_df is not None and not pose_df.empty
+            else None
+        )
         bounce_events = _bounce_events(bounces_df) if bounces_df is not None else []
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -385,6 +490,51 @@ def render_overlay(
                             _PLAYER_COLORS[side],
                             thickness=max(1, int(round(2 * scale))),
                         )
+
+                if pose_tracks is not None:
+                    frame_time = frame_index / fps
+                    for side, keypoint_tracks in pose_tracks.items():
+                        keypoints = {
+                            name: _interpolate_pose_keypoint(track, frame_time)
+                            for name, track in keypoint_tracks.items()
+                        }
+                        color = _POSE_COLORS[side]
+                        for start_name, end_name in POSE_SKELETON_EDGES:
+                            start = keypoints[start_name]
+                            end = keypoints[end_name]
+                            if (
+                                start is not None
+                                and end is not None
+                                and start[2] >= 0.3
+                                and end[2] >= 0.3
+                            ):
+                                cv2.line(
+                                    frame,
+                                    (
+                                        int(round(start[0] * scale)),
+                                        int(round(start[1] * scale)),
+                                    ),
+                                    (
+                                        int(round(end[0] * scale)),
+                                        int(round(end[1] * scale)),
+                                    ),
+                                    color,
+                                    thickness=max(1, int(round(2 * scale))),
+                                )
+                        for point in keypoints.values():
+                            if point is None or point[2] < 0.3:
+                                continue
+                            center = (
+                                int(round(point[0] * scale)),
+                                int(round(point[1] * scale)),
+                            )
+                            cv2.circle(
+                                frame,
+                                center,
+                                max(1, int(round(2 * scale))),
+                                color,
+                                thickness=cv2.FILLED,
+                            )
 
                 for bounce_frame, x_value, y_value, call in bounce_events:
                     age_frames = frame_index - bounce_frame
