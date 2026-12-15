@@ -19,6 +19,7 @@ from courtvision.ui.bounce_ui import render_bounce_map
 from courtvision.ui.overlay_ui import render_overlay_section
 from courtvision.ui.heatmap_ui import render_heatmap_section
 from courtvision.ui.pose_ui import render_pose_test
+from courtvision.ui.stroke_ui import render_stroke_dashboard
 
 
 st.set_page_config(
@@ -70,6 +71,7 @@ with ball_tab:
         st.info("Upload a clip first")
     render_bounce_map()
     render_overlay_section(video_path, homography)
+    render_stroke_dashboard(video_path)
 
 with developer_tools_tab:
     if homography is not None:
