@@ -197,14 +197,19 @@ def test_pose_csv_upload_reports_missing_columns_and_uses_widget_keys(
 
     overlay_ui.render_overlay_section(None, None)
 
-    assert widget_keys == ["overlay_pose_csv", "overlay_show_pose"]
+    assert widget_keys == [
+        "overlay_strokes_json",
+        "overlay_show_strokes",
+        "overlay_pose_csv",
+        "overlay_show_pose",
+    ]
     assert session_state["overlay_show_pose"] is True
     assert any("missing required columns" in message for message in errors)
     assert not any("Show pose is on" in message for message in infos)
 
 
 def test_pose_checkbox_without_csv_shows_info(monkeypatch):
-    session_state = {"overlay_show_pose": True}
+    session_state = {"overlay_show_pose": True, "overlay_show_strokes": True}
     infos = []
 
     class FakeStreamlit:
@@ -236,6 +241,91 @@ def test_pose_checkbox_without_csv_shows_info(monkeypatch):
     overlay_ui.render_overlay_section(None, None)
 
     assert any("no pose CSV is loaded" in message for message in infos)
+    assert any("no stroke JSON is loaded" in message for message in infos)
+
+
+def test_stroke_json_upload_is_cached_and_invalid_data_is_reported(monkeypatch):
+    session_state = {}
+    monkeypatch.setattr(
+        overlay_ui,
+        "st",
+        SimpleNamespace(session_state=session_state),
+    )
+    content = (
+        b'[{"stroke":"forehand","start_frame":1,"peak_frame":1,'
+        b'"end_frame":2,"timestamp_sec":0.1,"conf":0.9}]'
+    )
+    uploaded_file = SimpleNamespace(getvalue=lambda: content, name="sample_strokes.json")
+    parse_calls = []
+    original_loads = overlay_ui.json.loads
+
+    def record_loads(value):
+        parse_calls.append(value)
+        return original_loads(value)
+
+    monkeypatch.setattr(overlay_ui.json, "loads", record_loads)
+
+    first, error = overlay_ui._read_strokes(uploaded_file)
+    second, second_error = overlay_ui._read_strokes(uploaded_file)
+
+    assert first == second
+    assert first[0]["stroke"] == "forehand"
+    assert error is second_error is None
+    assert len(parse_calls) == 1
+    assert session_state["overlay_strokes"] is first
+
+    invalid_file = SimpleNamespace(
+        getvalue=lambda: b'[{"stroke":"forehand","start_frame":1.2,"end_frame":2,"conf":0.9}]',
+        name="bad_strokes.json",
+    )
+    invalid_strokes, invalid_error = overlay_ui._read_strokes(invalid_file)
+    assert invalid_strokes is None
+    assert "Stroke item 0 key 'start_frame'" in invalid_error
+
+
+def test_invalid_stroke_json_upload_shows_error(monkeypatch):
+    session_state = {
+        "overlay_strokes_json": SimpleNamespace(
+            getvalue=lambda: b'[{"stroke":"forehand","start_frame":1.2,"end_frame":2,"conf":0.9}]',
+            name="bad_strokes.json",
+        ),
+        "overlay_show_strokes": True,
+    }
+    errors = []
+
+    class FakeStreamlit:
+        def __init__(self):
+            self.session_state = session_state
+
+        @staticmethod
+        def subheader(_label):
+            return None
+
+        @staticmethod
+        def file_uploader(_label, **kwargs):
+            return session_state.get(kwargs["key"])
+
+        @staticmethod
+        def checkbox(_label, **kwargs):
+            return session_state.get(kwargs["key"], False)
+
+        @staticmethod
+        def caption(_message):
+            return None
+
+        @staticmethod
+        def error(message):
+            errors.append(message)
+
+        @staticmethod
+        def info(_message):
+            return None
+
+    monkeypatch.setattr(overlay_ui, "st", FakeStreamlit())
+
+    overlay_ui.render_overlay_section(None, None)
+
+    assert any("Stroke item 0 key 'start_frame'" in message for message in errors)
 
 
 def test_pose_csv_dataframe_is_cached_by_content_signature(monkeypatch):

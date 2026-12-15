@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 from pathlib import Path
 
 import numpy as np
@@ -13,7 +14,7 @@ from courtvision.ball_tracking import (
     clean_ball_track,
     detect_bounces,
 )
-from courtvision.overlay import render_overlay, validate_pose_df
+from courtvision.overlay import render_overlay, validate_pose_df, validate_strokes
 from courtvision.video_io import VideoReadError, open_video
 
 _BALL_COLUMNS = {
@@ -97,6 +98,30 @@ def _read_pose_detections(
     return pose_df
 
 
+def _read_strokes(uploaded_file) -> tuple[list[dict[str, object]] | None, str | None]:
+    content = uploaded_file.getvalue()
+    signature = hashlib.sha256(content).hexdigest()
+    if st.session_state.get("overlay_strokes_signature") == signature:
+        return (
+            st.session_state.get("overlay_strokes"),
+            st.session_state.get("overlay_strokes_error"),
+        )
+
+    try:
+        strokes = validate_strokes(json.loads(content.decode("utf-8-sig")))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+        st.session_state.pop("overlay_strokes", None)
+        st.session_state["overlay_strokes_error"] = str(error)
+    else:
+        st.session_state["overlay_strokes"] = strokes
+        st.session_state.pop("overlay_strokes_error", None)
+    st.session_state["overlay_strokes_signature"] = signature
+    return (
+        st.session_state.get("overlay_strokes"),
+        st.session_state.get("overlay_strokes_error"),
+    )
+
+
 def _get_video_fps(video_path: str) -> tuple[float, float]:
     metadata = st.session_state.get("video_metadata")
     if metadata is not None:
@@ -110,6 +135,22 @@ def _get_video_fps(video_path: str) -> tuple[float, float]:
 def render_overlay_section(video_path, homography) -> None:
     """Render a configurable annotated clip in the Ball tab."""
     st.subheader("Annotated overlay")
+    strokes_file = st.file_uploader(
+        "Stroke events JSON", type=["json"], key="overlay_strokes_json"
+    )
+    st.session_state.setdefault("overlay_show_strokes", False)
+    show_strokes = st.checkbox("Show stroke labels", key="overlay_show_strokes")
+    strokes = None
+    strokes_signature = None
+    if strokes_file is not None:
+        st.caption(f"Loaded stroke JSON: {strokes_file.name}")
+        strokes, strokes_error = _read_strokes(strokes_file)
+        strokes_signature = st.session_state.get("overlay_strokes_signature")
+        if strokes_error is not None:
+            st.error(f"Could not read stroke JSON: {strokes_error}")
+    elif show_strokes:
+        st.info("Show stroke labels is on, but no stroke JSON is loaded.")
+
     uploaded_pose_file = st.file_uploader(
         "Pose detections CSV",
         type=["csv"],
@@ -241,7 +282,8 @@ def render_overlay_section(video_path, homography) -> None:
 
     request_signature = hashlib.sha256(
         f"{video_signature}|{start_s:.6f}|{end_s:.6f}|"
-        f"{pose_signature if show_pose else ''}".encode("utf-8")
+        f"{pose_signature if show_pose else ''}|"
+        f"{strokes_signature if show_strokes else ''}".encode("utf-8")
     ).hexdigest()
     if st.button(
         "Render overlay",
@@ -263,6 +305,7 @@ def render_overlay_section(video_path, homography) -> None:
                 start_s=start_s,
                 end_s=end_s,
                 pose_df=pose_df if show_pose else None,
+                strokes=strokes if show_strokes else None,
                 progress_callback=update_progress,
             )
         except (OSError, RuntimeError, TypeError, ValueError) as error:

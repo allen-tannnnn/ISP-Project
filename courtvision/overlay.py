@@ -64,6 +64,125 @@ def validate_pose_df(pose_df: pd.DataFrame) -> None:
     _validate_columns(pose_df, _POSE_COLUMNS, "Pose CSV")
 
 
+def validate_strokes(
+    strokes: list[dict[str, object]] | None,
+) -> list[dict[str, object]] | None:
+    """Validate precomputed stroke events without modifying the input list."""
+    if strokes is None:
+        return None
+    if not isinstance(strokes, list):
+        raise ValueError("Stroke events must be a list.")  # noqa: TRY004
+
+    for index, event in enumerate(strokes):
+        if not isinstance(event, dict):
+            raise ValueError(  # noqa: TRY004
+                f"Stroke item {index} must be an object."
+            )
+        for key in ("stroke", "start_frame", "end_frame", "conf"):
+            if key not in event:
+                raise ValueError(
+                    f"Stroke item {index} is missing required key '{key}'."
+                )
+        if not isinstance(event["stroke"], str):
+            raise ValueError(  # noqa: TRY004
+                f"Stroke item {index} key 'stroke' must be a string."
+            )
+        for key in ("start_frame", "end_frame", "peak_frame"):
+            if key == "peak_frame" and key not in event:
+                continue
+            if type(event[key]) is not int:
+                raise ValueError(
+                    f"Stroke item {index} key '{key}' must be an integer."
+                )
+        if event["end_frame"] < event["start_frame"]:
+            raise ValueError(
+                f"Stroke item {index} key 'end_frame' must be greater than "
+                "or equal to 'start_frame'."
+            )
+        confidence = event["conf"]
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+            raise ValueError(  # noqa: TRY004
+                f"Stroke item {index} key 'conf' must be a finite number."
+            )
+        try:
+            finite_confidence = math.isfinite(confidence)
+        except OverflowError:
+            finite_confidence = False
+        if not finite_confidence:
+            raise ValueError(
+                f"Stroke item {index} key 'conf' must be a finite number."
+            )
+    return strokes
+
+
+def _draw_stroke_labels(
+    frame: np.ndarray,
+    active_strokes: list[dict[str, object]],
+    scale: float,
+) -> None:
+    height, width = frame.shape[:2]
+    padding = min(max(1, int(round(5 * scale))), max(0, (min(width, height) - 1) // 4))
+    margin = min(max(0, int(round(8 * scale))), max(0, width - 1))
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    thickness = max(1, int(round(2 * scale)))
+
+    for label_index, event in enumerate(
+        sorted(
+            active_strokes,
+            key=lambda item: (item["start_frame"], item["stroke"]),
+        )
+    ):
+        text = f"{event['stroke']} {event['conf']:.2f}"
+        font_scale = 0.6 * scale
+        (text_width, text_height), baseline = cv2.getTextSize(
+            text,
+            font,
+            font_scale,
+            thickness,
+        )
+        available_width = max(1, width - margin - 2 * padding)
+        if text_width > available_width:
+            font_scale *= available_width / text_width
+            (text_width, text_height), baseline = cv2.getTextSize(
+                text,
+                font,
+                font_scale,
+                thickness,
+            )
+        available_height = max(1, height - 2 * padding)
+        text_block_height = max(1, text_height + baseline)
+        if text_block_height > available_height:
+            font_scale *= available_height / text_block_height
+            (text_width, text_height), baseline = cv2.getTextSize(
+                text,
+                font,
+                font_scale,
+                thickness,
+            )
+
+        rect_width = min(width - margin, text_width + 2 * padding)
+        rect_height = min(height, text_height + baseline + 2 * padding)
+        x0 = min(margin, width - rect_width)
+        row_step = rect_height + max(1, int(round(3 * scale)))
+        y0 = min(
+            margin + label_index * row_step,
+            height - rect_height,
+        )
+        x1 = x0 + rect_width - 1
+        y1 = y0 + rect_height - 1
+        cv2.rectangle(frame, (x0, y0), (x1, y1), (0, 0, 0), thickness=cv2.FILLED)
+        cv2.putText(
+            frame,
+            text,
+            (x0 + padding, y1 - padding - baseline),
+            font,
+            font_scale,
+            (255, 255, 255),
+            thickness,
+            cv2.LINE_AA,
+        )
+
+
 def _pose_tracks(
     pose_df: pd.DataFrame,
 ) -> dict[str, dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
@@ -306,8 +425,10 @@ def render_overlay(
     bounce_hold_s=1.0,
     progress_callback: Callable[[int, int], None] | None = None,
     pose_df: pd.DataFrame | None = None,
+    strokes: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
-    """Render ball, player, bounce, and optional pose annotations."""
+    """Render ball, player, bounce, pose, and optional stroke annotations."""
+    stroke_events = validate_strokes(strokes)
     start_s = _number("start_s", start_s)
     trail_s = _number("trail_s", trail_s)
     bounce_hold_s = _number("bounce_hold_s", bounce_hold_s)
@@ -563,6 +684,15 @@ def render_overlay(
                         max(1, int(round(scale))),
                         cv2.LINE_AA,
                     )
+
+                if stroke_events:
+                    active_strokes = [
+                        event
+                        for event in stroke_events
+                        if event["start_frame"] <= frame_index <= event["end_frame"]
+                    ]
+                    if active_strokes:
+                        _draw_stroke_labels(frame, active_strokes, scale)
 
                 writer.write(frame)
                 frames_written += 1

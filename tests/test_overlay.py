@@ -82,6 +82,139 @@ def test_overlay_writes_expected_frames_and_scaled_size(
     assert progress[-1] == (5, 5)
 
 
+def test_stroke_labels_use_original_frame_ranges_and_scale(
+    tmp_path,
+    monkeypatch,
+):
+    video_path = tmp_path / "gray_frames.mp4"
+    writer = cv2.VideoWriter(
+        str(video_path),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        10.0,
+        (64, 48),
+    )
+    if not writer.isOpened():
+        pytest.fail("OpenCV could not create the synthetic MP4 video.")
+    try:
+        for value in range(20, 220, 20):
+            writer.write(np.full((48, 64, 3), value, dtype=np.uint8))
+    finally:
+        writer.release()
+
+    events = [
+        {"stroke": "forehand", "start_frame": 3, "end_frame": 4, "conf": 0.6},
+        {"stroke": "serve", "start_frame": 2, "end_frame": 3, "conf": 0.8},
+        {"stroke": "backhand", "start_frame": 3, "end_frame": 4, "conf": 0.7},
+    ]
+    original_events = [event.copy() for event in events]
+    labels = []
+    rectangles = []
+    original_put_text = cv2.putText
+    original_rectangle = cv2.rectangle
+
+    def record_text(frame, text, origin, font, font_scale, color, thickness, line):
+        labels.append(
+            (text, int(frame[-1, -1, 0]), font_scale, thickness, origin)
+        )
+        return original_put_text(
+            frame, text, origin, font, font_scale, color, thickness, line
+        )
+
+    def record_rectangle(frame, start, end, color, **kwargs):
+        rectangles.append((start, end, frame.shape[:2]))
+        return original_rectangle(frame, start, end, color, **kwargs)
+
+    monkeypatch.setattr("courtvision.overlay.cv2.putText", record_text)
+    monkeypatch.setattr("courtvision.overlay.cv2.rectangle", record_rectangle)
+    render_overlay(
+        video_path,
+        tmp_path / "stroke_labels.mp4",
+        strokes=events,
+        start_s=0.2,
+        end_s=0.6,
+        max_height=24,
+    )
+
+    source_gray_by_frame = {20 + frame * 20: frame for frame in range(10)}
+    labels_by_source_frame = {}
+    for label in labels:
+        source_frame = min(
+            source_gray_by_frame,
+            key=lambda gray: abs(label[1] - gray),
+        )
+        labels_by_source_frame.setdefault(source_gray_by_frame[source_frame], []).append(
+            label
+        )
+    assert [item[0] for item in labels_by_source_frame[2]] == ["serve 0.80"]
+    assert [item[0] for item in labels_by_source_frame[3]] == [
+        "serve 0.80",
+        "backhand 0.70",
+        "forehand 0.60",
+    ]
+    assert [item[0] for item in labels_by_source_frame[4]] == [
+        "backhand 0.70",
+        "forehand 0.60",
+    ]
+    assert set(labels_by_source_frame) == {2, 3, 4}
+    assert all(0 < item[2] < 0.3 for item in labels)
+    assert all(item[3] == 1 for item in labels)
+    assert all(
+        0 <= start[0] <= end[0] < width
+        and 0 <= start[1] <= end[1] < height
+        for start, end, (height, width) in rectangles
+    )
+    assert events == original_events
+
+
+def test_none_and_empty_strokes_produce_identical_video_bytes(
+    synthetic_video,
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setattr("courtvision.overlay.shutil.which", lambda _name: None)
+    without_strokes = tmp_path / "without_strokes.mp4"
+    empty_strokes = tmp_path / "empty_strokes.mp4"
+
+    render_overlay(synthetic_video, without_strokes, strokes=None)
+    render_overlay(synthetic_video, empty_strokes, strokes=[])
+
+    assert without_strokes.read_bytes() == empty_strokes.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("event", "message"),
+    [
+        (
+            {"stroke": "forehand", "start_frame": True, "end_frame": 2, "conf": 0.8},
+            "Stroke item 0 key 'start_frame'",
+        ),
+        (
+            {"stroke": "forehand", "start_frame": 1.5, "end_frame": 2, "conf": 0.8},
+            "Stroke item 0 key 'start_frame'",
+        ),
+        (
+            {"stroke": "forehand", "start_frame": 3, "end_frame": 2, "conf": 0.8},
+            "Stroke item 0 key 'end_frame'",
+        ),
+        (
+            {"stroke": "forehand", "start_frame": 1, "end_frame": 2, "conf": "0.8"},
+            "Stroke item 0 key 'conf'",
+        ),
+        (
+            {"stroke": "forehand", "start_frame": 1, "end_frame": 2},
+            "Stroke item 0.*conf",
+        ),
+    ],
+)
+def test_overlay_rejects_invalid_stroke_events(synthetic_video, tmp_path, event, message):
+    with pytest.raises(ValueError, match=message):
+        render_overlay(
+            synthetic_video,
+            tmp_path / "invalid_strokes.mp4",
+            strokes=[event],
+        )
+
+
 def test_overlay_draws_interpolated_ball_at_scaled_position(
     synthetic_video,
     tmp_path,

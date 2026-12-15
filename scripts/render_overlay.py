@@ -15,7 +15,7 @@ from courtvision.ball_tracking import (
     detect_bounces,
 )
 from courtvision.calibration import calibration_from_dict
-from courtvision.overlay import render_overlay, validate_pose_df
+from courtvision.overlay import render_overlay, validate_pose_df, validate_strokes
 from courtvision.video_io import VideoReadError, open_video
 
 _BALL_COLUMNS = {
@@ -34,6 +34,8 @@ def _run(args: argparse.Namespace) -> int:
     players_path = Path(args.players_csv) if args.players_csv else None
     pose_csv = getattr(args, "pose_csv", None)
     pose_path = Path(pose_csv) if pose_csv else None
+    strokes_json = getattr(args, "strokes_json", None)
+    strokes_path = Path(strokes_json) if strokes_json else None
     inputs = [
         ("video", video_path),
         ("ball CSV", ball_path),
@@ -43,9 +45,26 @@ def _run(args: argparse.Namespace) -> int:
         inputs.append(("players CSV", players_path))
     if pose_path is not None:
         inputs.append(("pose CSV", pose_path))
+    if strokes_path is not None:
+        inputs.append(("stroke JSON", strokes_path))
     for label, path in inputs:
         if not path.is_file():
             print(f"Error: {label} not found: {path}", file=sys.stderr)
+            return 1
+
+    strokes = None
+    if strokes_path is not None:
+        try:
+            strokes = validate_strokes(
+                json.loads(strokes_path.read_text(encoding="utf-8-sig"))
+            )
+        except (
+            OSError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValueError,
+        ) as error:
+            print(f"Error: could not read stroke JSON: {error}", file=sys.stderr)
             return 1
 
     output_path = Path(args.out)
@@ -104,6 +123,7 @@ def _run(args: argparse.Namespace) -> int:
             pose_df=poses,
             start_s=args.start,
             end_s=args.end,
+            strokes=strokes,
         )
     except (OSError, RuntimeError, TypeError, ValueError) as error:
         print(f"Error: could not render overlay: {error}", file=sys.stderr)
@@ -126,6 +146,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ball-csv", required=True, help="Ball detections CSV.")
     parser.add_argument("--players-csv", help="Optional player detections CSV.")
     parser.add_argument("--pose-csv", help="Optional pose detections CSV.")
+    parser.add_argument(
+        "--strokes-json",
+        help="Optional precomputed stroke events JSON.",
+    )
     parser.add_argument("--calibration", required=True, help="Calibration JSON.")
     parser.add_argument("--out", default="data/overlay.mp4", help="Output video path.")
     parser.add_argument("--start", type=float, default=0.0, help="Start time in seconds.")
