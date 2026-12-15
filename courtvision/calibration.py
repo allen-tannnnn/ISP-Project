@@ -63,6 +63,12 @@ REFERENCE_POINT_PRESETS: dict[str, tuple[Point, Point, Point, Point]] = {
         (36.0, 78.0),
         (0.0, 78.0),
     ),
+    "service_box_corners": (
+        (4.5, 18.0),
+        (31.5, 18.0),
+        (31.5, 60.0),
+        (4.5, 60.0),
+    ),
 }
 
 DEFAULT_REFERENCE_PRESET = "singles_corners"

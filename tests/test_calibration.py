@@ -40,6 +40,24 @@ def test_pixel_points_map_to_their_court_coordinates():
     np.testing.assert_allclose(mapped_points, COURT_POINTS, atol=0.01)
 
 
+def test_service_box_corners_preset_computes_a_homography():
+    court_points = get_reference_points("service_box_corners")
+
+    assert court_points == (
+        (4.5, 18.0),
+        (31.5, 18.0),
+        (31.5, 60.0),
+        (4.5, 60.0),
+    )
+    homography = compute_homography(PIXEL_POINTS, court_points)
+
+    np.testing.assert_allclose(
+        pixel_to_court(homography, PIXEL_POINTS),
+        court_points,
+        atol=0.01,
+    )
+
+
 @pytest.mark.parametrize(
     "points",
     [
@@ -222,13 +240,14 @@ def test_legacy_margin_ft_sets_both_diagram_margins():
     )
 
 
-def _saved_calibration():
-    homography = compute_homography(PIXEL_POINTS, COURT_POINTS)
+def _saved_calibration(preset_name="singles_corners"):
+    court_points = get_reference_points(preset_name)
+    homography = compute_homography(PIXEL_POINTS, court_points)
     return calibration_to_dict(
         PIXEL_POINTS,
-        COURT_POINTS,
+        court_points,
         homography,
-        "singles_corners",
+        preset_name,
         (1280, 720),
         video_name="match.mp4",
     )
@@ -245,6 +264,31 @@ def test_calibration_dict_round_trips_through_json():
     assert loaded_data["preset"] == "singles_corners"
     assert loaded_data["frame_width"] == 1280
     assert loaded_data["frame_height"] == 720
+
+
+@pytest.mark.parametrize("preset_name", ("singles_corners", "doubles_corners"))
+def test_calibration_from_dict_loads_existing_presets(preset_name):
+    saved_data = _saved_calibration(preset_name)
+
+    loaded_data = calibration_from_dict(json.loads(json.dumps(saved_data)))
+
+    assert loaded_data["preset"] == preset_name
+    np.testing.assert_allclose(
+        loaded_data["court_points"],
+        get_reference_points(preset_name),
+    )
+
+
+def test_service_box_preset_round_trips_through_calibration_json():
+    saved_data = _saved_calibration("service_box_corners")
+
+    loaded_data = calibration_from_dict(json.loads(json.dumps(saved_data)))
+
+    assert loaded_data["preset"] == "service_box_corners"
+    np.testing.assert_allclose(
+        loaded_data["court_points"],
+        get_reference_points("service_box_corners"),
+    )
 
 
 @pytest.mark.parametrize(
