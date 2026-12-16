@@ -1,0 +1,3 @@
+trajectory,calibration_applied,eligible_observations,segments,local_maxima,rejected_no_before_or_after_window,rejected_window_tolerance,window_valid,drop_below_25px,rise_below_25px,qualified_pre_grouping,grouped_final
+previous_HEAD,False,1777,24,214,7,0,207,173,178,14,14
+current_validated,True,422,154,9,6,0,3,3,1,0,0

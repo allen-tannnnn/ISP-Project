@@ -11,8 +11,8 @@ import pandas as pd
 
 from courtvision.ball_tracking import (
     bounces_to_court,
-    clean_ball_track,
     detect_bounces,
+    validated_ball_track,
 )
 from courtvision.calibration import calibration_from_dict
 from courtvision.overlay import render_overlay, validate_pose_df, validate_strokes
@@ -88,10 +88,18 @@ def _run(args: argparse.Namespace) -> int:
         poses = pd.read_csv(pose_path) if pose_path is not None else None
         if poses is not None:
             validate_pose_df(poses)
-        calibration_data = json.loads(
-            calibration_path.read_text(encoding="utf-8-sig")
-        )
+        calibration_data = json.loads(calibration_path.read_text(encoding="utf-8-sig"))
         homography = calibration_from_dict(calibration_data)["H"]
+        diagnostics_path = getattr(args, "diagnostics", None)
+        ball_diagnostics = None
+        if diagnostics_path:
+            with Path(diagnostics_path).open(
+                "r",
+                encoding="utf-8-sig",
+            ) as diagnostics_file:
+                ball_diagnostics = [
+                    json.loads(line) for line in diagnostics_file if line.strip()
+                ]
     except (
         OSError,
         UnicodeDecodeError,
@@ -111,7 +119,10 @@ def _run(args: argparse.Namespace) -> int:
     capture.release()
 
     try:
-        cleaned = clean_ball_track(detections, fps=metadata.fps)
+        cleaned = validated_ball_track(
+            detections,
+            fps=metadata.fps,
+        )
         candidates = detect_bounces(cleaned)
         mapped_bounces = bounces_to_court(candidates, homography)
         result = render_overlay(
@@ -124,14 +135,16 @@ def _run(args: argparse.Namespace) -> int:
             start_s=args.start,
             end_s=args.end,
             strokes=strokes,
+            raw_detections_df=detections,
+            ball_diagnostics=ball_diagnostics,
+            homography=homography,
         )
     except (OSError, RuntimeError, TypeError, ValueError) as error:
         print(f"Error: could not render overlay: {error}", file=sys.stderr)
         return 1
 
     print(
-        f"Overlay saved to '{result['out_path']}' "
-        f"({result['frames_written']} frames)."
+        f"Overlay saved to '{result['out_path']}' ({result['frames_written']} frames)."
     )
     if result["warning"]:
         print(f"Warning: {result['warning']}", file=sys.stderr)
@@ -151,8 +164,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional precomputed stroke events JSON.",
     )
     parser.add_argument("--calibration", required=True, help="Calibration JSON.")
+    parser.add_argument(
+        "--diagnostics",
+        help="Optional per-frame JSONL diagnostics from process_ball.",
+    )
     parser.add_argument("--out", default="data/overlay.mp4", help="Output video path.")
-    parser.add_argument("--start", type=float, default=0.0, help="Start time in seconds.")
+    parser.add_argument(
+        "--start", type=float, default=0.0, help="Start time in seconds."
+    )
     parser.add_argument("--end", type=float, help="End time in seconds.")
     parser.add_argument("--force", action="store_true", help="Overwrite the output.")
     return _run(parser.parse_args(argv))

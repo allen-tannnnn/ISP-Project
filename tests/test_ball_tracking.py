@@ -10,6 +10,7 @@ from courtvision.ball_tracking import (
     detect_hits,
     estimate_speeds,
     summarize_track,
+    validated_ball_track,
 )
 from courtvision.detection import POSE_KEYPOINT_NAMES
 
@@ -36,19 +37,20 @@ def _track(times, centers, frame_step=1):
     return pd.DataFrame(rows)
 
 
-def test_rejects_far_off_outlier_as_jump():
+def test_accepts_abrupt_motion_as_a_track_discontinuity():
     df = _track(
         [0.0, 0.1, 0.2, 0.3, 0.4],
         [(0, 0), (10, 10), (20, 20), (2000, 2000), (40, 40)],
     )
 
-    cleaned = clean_ball_track(df, fps=30, max_speed_px_s=500)
+    cleaned = clean_ball_track(df, fps=30)
 
-    assert cleaned.loc[3, "status"] == "rejected_jump"
-    assert np.isnan(cleaned.loc[3, "x"])
+    assert cleaned.loc[3, "status"] == "detected"
+    assert cleaned.loc[3, "x"] == pytest.approx(2000)
+    assert cleaned.loc[3, "trajectory_discontinuity"]
     assert cleaned.loc[4, "status"] == "detected"
     summary = summarize_track(cleaned)
-    assert summary["rejected_jump"] == 1
+    assert summary["rejected_jump"] == 0
     assert summary["total_rows"] == 5
 
 
@@ -67,16 +69,26 @@ def test_rejects_long_stationary_run():
 
 def test_interpolates_short_gap_but_not_long_gap():
     df = _track(
-        [0.0, 0.1, 0.2, 0.3, 0.7, 1.0, 1.1],
-        [(0, 0), (10, 0), None, (30, 0), None, (100, 0), (110, 0)],
+        [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.9, 1.0, 1.1],
+        [
+            (0, 0),
+            (10, 0),
+            None,
+            (30, 0),
+            (40, 0),
+            (50, 0),
+            None,
+            (100, 0),
+            (110, 0),
+        ],
     )
 
     cleaned = clean_ball_track(df, fps=30, max_gap_s=0.25)
 
     assert cleaned.loc[2, "status"] == "interpolated"
-    assert cleaned.loc[2, "x"] == 20
-    assert cleaned.loc[4, "status"] == "missing"
-    assert np.isnan(cleaned.loc[4, "x"])
+    assert cleaned.loc[2, "x"] == pytest.approx(20)
+    assert cleaned.loc[6, "status"] == "missing"
+    assert np.isnan(cleaned.loc[6, "x"])
 
 
 def test_gap_threshold_uses_time_with_larger_frame_step():
@@ -104,6 +116,364 @@ def test_input_is_unchanged_and_result_preserves_index_order():
     assert cleaned["frame_index"].tolist() == [0, 1, 2]
 
 
+def _candidate(x, y, confidence=0.9):
+    return {
+        "center": (float(x), float(y)),
+        "bbox": (float(x - 2), float(y - 2), float(x + 2), float(y + 2)),
+        "confidence": confidence,
+    }
+
+
+def test_trajectory_continuity_selects_lower_confidence_candidate():
+    df = _track([0.0, 0.1, 0.2], [(0, 0), (100, 100), (100, 100)])
+    candidates = [
+        [_candidate(0, 0, 0.6)],
+        [_candidate(10, 0, 0.5), _candidate(100, 100, 0.95)],
+        [_candidate(20, 0, 0.45), _candidate(101, 100, 0.99)],
+    ]
+
+    tracked = clean_ball_track(df, fps=30, candidates=candidates)
+    diagnostic = tracked.attrs["diagnostics"][1]
+
+    assert tracked["x"].tolist() == pytest.approx([0, 10, 20])
+    assert tracked["selected_candidate_index"].tolist() == [0, 0, 0]
+    assert diagnostic["predicted_position"] == pytest.approx([0, 0])
+    assert diagnostic["candidates"][1]["rejection_reason"] == "lower_ranked_candidate"
+    assert diagnostic["prediction_distance_px"] == pytest.approx(10)
+
+
+def test_adaptive_prediction_gate_accounts_for_recent_speed_and_elapsed_time():
+    df = _track([0.0, 0.1, 0.5], [(0, 0), (10, 0), (90, 0)])
+
+    narrow_gate = clean_ball_track(
+        df,
+        fps=30,
+        prediction_gate_px=12,
+        prediction_speed_scale=0,
+    )
+    adaptive_gate = clean_ball_track(
+        df,
+        fps=30,
+        prediction_gate_px=12,
+        prediction_speed_scale=1,
+    )
+
+    assert narrow_gate.loc[2, "status"] == "detected"
+    assert narrow_gate.loc[2, "trajectory_discontinuity"]
+    assert adaptive_gate.loc[2, "status"] == "detected"
+    assert not adaptive_gate.loc[2, "trajectory_discontinuity"]
+
+
+def test_raw_candidate_rejection_reasons_are_preserved():
+    df = _track([0.0], [None])
+    candidates = [
+        [
+            {"center": (float("nan"), 1.0), "confidence": 0.9},
+            _candidate(10, 10, confidence=0.1),
+        ]
+    ]
+
+    tracked = clean_ball_track(df, fps=30, candidates=candidates)
+    diagnostic = tracked.attrs["diagnostics"][0]
+
+    assert tracked.loc[0, "status"] == "rejected_invalid_candidate"
+    assert [candidate["rejection_reason"] for candidate in diagnostic["candidates"]] == [
+        "invalid_candidate",
+        "below_min_confidence",
+    ]
+
+
+def test_invalid_timestamp_keeps_raw_candidates_in_diagnostics():
+    df = _track([0.0], [(5, 6)])
+    df.loc[0, "time_sec"] = np.nan
+
+    tracked = clean_ball_track(df, fps=30)
+    diagnostic = tracked.attrs["diagnostics"][0]
+
+    assert tracked.loc[0, "status"] == "missing"
+    assert diagnostic["rejection_reason"] == "invalid_timestamp"
+    assert diagnostic["candidates"][0]["center"] == pytest.approx([5, 6])
+    assert diagnostic["candidates"][0]["rejection_reason"] == "invalid_timestamp"
+
+
+def test_stationary_reflection_is_rejected_and_tracker_reacquires_movement():
+    times = np.arange(0.0, 0.8, 0.1)
+    centers = [
+        (100, 100),
+        (101, 100),
+        (99, 100),
+        (100, 101),
+        (100, 99),
+        (100, 100),
+        (150, 100),
+        (160, 100),
+    ]
+
+    tracked = clean_ball_track(_track(times, centers), fps=30)
+
+    assert tracked.loc[:5, "status"].tolist() == ["rejected_stationary"] * 6
+    assert tracked.loc[6:, "status"].tolist() == ["detected", "detected"]
+    assert tracked.loc[6:, "x"].tolist() == pytest.approx([150, 160])
+
+
+def test_active_ball_can_pause_briefly_without_stationary_rejection():
+    tracked = clean_ball_track(
+        _track(
+            np.arange(0.0, 1.0, 0.1),
+            [
+                (0, 0),
+                (10, 0),
+                (20, 0),
+                (20, 0),
+                (20, 0),
+                (20, 0),
+                (20, 0),
+                (20, 0),
+                (30, 0),
+                (40, 0),
+            ],
+        ),
+        fps=30,
+    )
+
+    assert tracked["status"].tolist() == ["detected"] * 10
+
+
+def test_active_ball_can_drift_and_pause_past_stationary_threshold():
+    times = np.arange(11, dtype=float) / 10
+    centers = [(50, 100), (60, 100), (70, 100), *[(72, 100)] * 8]
+
+    tracked = clean_ball_track(_track(times, centers), fps=30)
+
+    assert tracked["status"].tolist() == ["detected"] * len(times)
+
+
+def test_repeated_background_candidate_is_rejected_across_short_detection_gaps():
+    df = _track(
+        [0.0, 0.1, 0.4, 0.7],
+        [(100, 100), (100, 100), None, (100, 100)],
+    )
+    candidates = [
+        [_candidate(100, 100)],
+        [_candidate(100, 100)],
+        [],
+        [_candidate(100, 100)],
+    ]
+
+    tracked = clean_ball_track(
+        df,
+        fps=30,
+        candidates=candidates,
+        stationary_max_gap_s=1.0,
+    )
+
+    assert tracked["status"].tolist() == [
+        "rejected_stationary",
+        "rejected_stationary",
+        "missing",
+        "rejected_stationary",
+    ]
+
+
+def test_genuinely_slow_moving_ball_is_not_classified_as_stationary():
+    tracked = clean_ball_track(
+        _track([0.0, 0.1, 0.2, 0.3, 0.4], [(0, 0), (3, 0), (6, 0), (9, 0), (12, 0)]),
+        fps=30,
+    )
+
+    assert tracked["status"].tolist() == ["detected"] * 5
+
+
+def test_slow_drift_inside_stationary_radius_is_not_a_stationary_reflection():
+    times = np.arange(8) * (2 / 30)
+    centers = [(100 - index * 0.8, 200) for index in range(len(times))]
+
+    tracked = clean_ball_track(_track(times, centers), fps=30)
+
+    assert tracked["status"].tolist() == ["detected"] * len(times)
+
+
+@pytest.mark.parametrize(
+    "centers",
+    [
+        [(325, 248), (332, 268), (337, 253), (410, 168), (349, 230), (356, 224)],
+        [(237, 237), (234, 248), (240, 234), (410, 168), (253, 202), (261, 187)],
+    ],
+)
+def test_jump_near_racket_is_kept_without_future_support(centers):
+    times = np.arange(len(centers)) * (2 / 30)
+    tracked = clean_ball_track(_track(times, centers), fps=30)
+
+    assert tracked.loc[2, "status"] == "detected"
+    assert tracked.loc[2, "trajectory_event"]
+
+
+def test_abrupt_bounce_candidate_is_retained_without_future_support():
+    tracked = clean_ball_track(
+        _track(
+            [0.0, 0.1, 0.2, 0.3, 0.4],
+            [(0, 0), (2, 0), (42, 40), (82, 0), (122, -40)],
+        ),
+        fps=30,
+    )
+
+    assert tracked.loc[2, "status"] == "detected"
+    assert tracked.loc[2, "trajectory_discontinuity"]
+
+
+def test_sudden_speed_change_does_not_reject_a_candidate():
+    tracked = clean_ball_track(
+        _track(
+            [0.0, 0.1, 0.2, 0.3, 0.4],
+            [(0, 0), (2, 0), (42, 40), (122, -80), (202, -160)],
+        ),
+        fps=30,
+    )
+
+    assert tracked.loc[2, "status"] == "detected"
+    assert tracked.loc[2, "trajectory_discontinuity"]
+
+
+def test_interpolates_gap_only_with_bidirectional_motion_support():
+    tracked = clean_ball_track(
+        _track(
+            [0.0, 0.1, 0.2, 0.3, 0.4, 0.5],
+            [(0, 0), (10, 0), None, (30, 0), (40, 0), (50, 0)],
+        ),
+        fps=30,
+        max_gap_s=0.2,
+    )
+
+    assert tracked.loc[2, "status"] == "interpolated"
+    assert tracked.loc[2, ["x", "y"]].tolist() == pytest.approx([20, 0])
+    assert tracked.loc[2, "rejection_reason"] == (
+        "locally_supported_trajectory_gap"
+    )
+
+
+def test_does_not_bridge_gap_from_temporal_adjacency_alone():
+    tracked = clean_ball_track(
+        _track(
+            [0.0, 0.1, 0.2, 0.3, 0.4],
+            [(0, 0), (10, 0), None, (30, 0), None],
+        ),
+        fps=30,
+        max_gap_s=0.2,
+    )
+
+    assert tracked.loc[2, "status"] == "predicted"
+    assert tracked.loc[2, "x"] == pytest.approx(20)
+
+
+def test_predicted_positions_are_not_bounce_evidence():
+    track = pd.DataFrame(
+        {
+            "frame_index": [0, 1, 2, 3, 4],
+            "time_sec": [0.0, 0.1, 0.2, 0.3, 0.4],
+            "x": [0, 10, 20, 30, 40],
+            "y": [0, 40, 80, 40, 0],
+            "status": ["detected", "predicted", "predicted", "predicted", "detected"],
+        }
+    )
+
+    assert detect_bounces(track).empty
+
+
+def test_sample4_bounce_candidate_survives_supported_local_reversal():
+    from pathlib import Path
+
+    data_dir = Path(__file__).resolve().parents[1] / "data"
+    raw = pd.read_csv(data_dir / "ball_detections4.csv")
+    tracked = clean_ball_track(raw, fps=30)
+    repeated = clean_ball_track(raw, fps=30)
+
+    event = tracked.loc[tracked["frame_index"] == 1232].iloc[0]
+    reflection_rows = tracked.loc[tracked["frame_index"].isin([352, 1224, 1522])]
+    bridged_row = tracked.loc[tracked["frame_index"] == 580].iloc[0]
+    bridged_diagnostic = next(
+        row for row in tracked.attrs["diagnostics"] if row["frame_index"] == 580
+    )
+    assert event["status"] == "detected"
+    assert reflection_rows["status"].tolist() == ["rejected_stationary"] * 3
+    assert bridged_row["status"] == "interpolated"
+    assert bridged_row["center_x_px"] == pytest.approx(410.73)
+    assert bridged_diagnostic["interpolation_source_reason"] == (
+        "stationary_candidate_run"
+    )
+    assert bridged_diagnostic["candidates"][0]["decision"] == "rejected"
+    assert_frame_equal(tracked, repeated)
+    assert tracked.attrs["diagnostics"] == repeated.attrs["diagnostics"]
+
+
+def test_occlusion_is_predicted_briefly_and_reacquired():
+    df = _track(
+        [0.0, 0.1, 0.2, 0.3, 0.4],
+        [(0, 0), (10, 0), None, None, (40, 0)],
+    )
+
+    tracked = clean_ball_track(df, fps=30, max_gap_s=0.2)
+
+    assert tracked.loc[2:3, "status"].tolist() == ["predicted", "predicted"]
+    assert tracked.loc[2:3, "x"].tolist() == pytest.approx([20, 30])
+    assert tracked.loc[4, "status"] == "detected"
+    assert tracked.attrs["diagnostics"][2]["rejection_reason"] == (
+        "temporary_occlusion"
+    )
+
+
+@pytest.mark.parametrize(
+    ("centers", "expected_event"),
+    [
+        ([(0, 0), (10, 0), (20, 0), (10, 0), (0, 0)], "suspected_impact"),
+        ([(0, 0), (0, 10), (0, 20), (0, 10), (0, 0)], "suspected_bounce"),
+    ],
+)
+def test_legitimate_direction_change_is_kept_as_discontinuity(
+    centers,
+    expected_event,
+):
+    tracked = clean_ball_track(
+        _track(np.arange(len(centers)) * 0.1, centers),
+        fps=30,
+    )
+
+    assert tracked["status"].tolist() == ["detected"] * len(centers)
+    event_rows = tracked.loc[tracked["trajectory_discontinuity"]]
+    assert len(event_rows) == 1
+    assert event_rows.iloc[0]["trajectory_event"] == expected_event
+
+
+def test_image_tracker_accepts_positions_outside_calibrated_court():
+    df = _track([0.0, 0.1], [(101, 180), (1000, 500)])
+    candidates = [
+        [_candidate(101, 180)],
+        [_candidate(1000, 500)],
+    ]
+    tracked = clean_ball_track(
+        df,
+        fps=30,
+        candidates=candidates,
+    )
+
+    assert tracked.loc[0, "status"] == "detected"
+    assert tracked.loc[1, "status"] == "detected"
+    assert tracked.loc[1, "trajectory_discontinuity"]
+    assert tracked.attrs["diagnostics"][1]["candidates"][0]["decision"] == "selected"
+
+
+def test_validated_csv_is_consumed_without_running_cleanup_again():
+    raw = _track([0.0, 0.1], [(100, 100), (1000, 1000)])
+    raw["tracking_status"] = ["detected", "missing"]
+    raw["tracking_x_px"] = [5.0, np.nan]
+    raw["tracking_y_px"] = [6.0, np.nan]
+
+    tracked = validated_ball_track(raw, fps=30)
+
+    assert tracked["status"].tolist() == ["detected", "missing"]
+    assert tracked.loc[0, ["x", "y"]].tolist() == [5.0, 6.0]
+    assert np.isnan(tracked.loc[1, "x"])
+
+
 def _bounce_track(times, y_values):
     return pd.DataFrame(
         {
@@ -111,10 +481,7 @@ def _bounce_track(times, y_values):
             "time_sec": times,
             "x": np.arange(len(times), dtype=float),
             "y": y_values,
-            "status": [
-                "detected" if np.isfinite(y) else "missing"
-                for y in y_values
-            ],
+            "status": ["detected" if np.isfinite(y) else "missing" for y in y_values],
         }
     )
 

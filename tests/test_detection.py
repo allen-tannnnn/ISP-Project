@@ -21,6 +21,31 @@ def test_ball_detector_raises_for_missing_model_path(tmp_path):
         BallDetector(model_path=tmp_path / "missing.pt")
 
 
+def test_ball_detector_preserves_all_candidates_and_legacy_returns_best():
+    detector = BallDetector.__new__(BallDetector)
+    detector.model = _FakeBallModel(
+        [
+            _FakeBallBox((10, 20, 20, 30), 0.42),
+            _FakeBallBox((40, 50, 60, 70), 0.91),
+        ]
+    )
+    detector.conf = 0.15
+    detector.imgsz = 1280
+    frame = np.zeros((80, 100, 3), dtype=np.uint8)
+
+    candidates = detector.detect_ball_candidates(frame, conf=0.01)
+    best = detector.detect_ball(frame)
+
+    assert [item["confidence"] for item in candidates] == pytest.approx([0.42, 0.91])
+    assert candidates[0]["bbox"] == (10.0, 20.0, 20.0, 30.0)
+    assert candidates[0]["center"] == (15.0, 25.0)
+    assert best == candidates[1]
+    assert detector.model.calls[0]["conf"] == 0.01
+    assert detector.model.calls[0]["max_det"] == 1000
+    assert detector.model.calls[0]["iou"] == 0.7
+    assert detector.model.calls[0]["augment"] is False
+
+
 class _FakePoseModel:
     def __init__(self, result):
         self.result = result
@@ -36,6 +61,27 @@ class _FakeBox:
 
 class _FakeBoxes(list):
     pass
+
+
+class _FakeBallBox:
+    def __init__(self, bbox, confidence):
+        self.xyxy = np.asarray([bbox], dtype=np.float32)
+        self.conf = np.asarray([confidence], dtype=np.float32)
+
+
+class _FakeBallResult:
+    def __init__(self, boxes):
+        self.boxes = boxes
+
+
+class _FakeBallModel:
+    def __init__(self, boxes):
+        self.boxes = boxes
+        self.calls = []
+
+    def predict(self, **kwargs):
+        self.calls.append(kwargs)
+        return [_FakeBallResult(self.boxes)]
 
 
 class _FakeKeypoints:
@@ -123,9 +169,7 @@ def test_pose_detector_uses_zero_confidence_when_keypoint_conf_is_missing():
     result = detector.detect_poses(np.zeros((48, 64, 3), dtype=np.uint8))
 
     assert len(result) == 1
-    assert all(
-        keypoint[2] == 0.0 for keypoint in result[0]["keypoints"].values()
-    )
+    assert all(keypoint[2] == 0.0 for keypoint in result[0]["keypoints"].values())
 
 
 HOMOGRAPHY = np.array(

@@ -1,0 +1,29 @@
+{
+  "investigated_at": "2026-12-15",
+  "git_head": "0684995615660ef4e2553884fb1d0969332abc01",
+  "previous_code_source": "isolated detached worktree at HEAD",
+  "same_video": "data/sample_clips/sample4.mp4",
+  "same_detections": "data/ball_detections4.csv",
+  "same_calibration": "data/calibration4.json",
+  "calibration_video_name": "sample4.mp4",
+  "sample4_fps": 30,
+  "sample4_video_frames": 3600,
+  "sample4_csv_rows": 1800,
+  "sample4_csv_frame_index_step": 2,
+  "sample4_current_calibrated_status_counts": {
+    "rejected_stationary": 1257,
+    "detected": 422,
+    "rejected_jump": 109,
+    "rejected_outside_court": 12
+  },
+  "sample4_previous_status_counts": {
+    "detected": 1777,
+    "rejected_jump": 23
+  },
+  "saved_bounce_check_rows": 51,
+  "saved_bounce_check_matches_previous_HEAD_for_ball_detections_csv": true,
+  "sha256": {
+    "ball_detections4.csv": "d40301f4c2ed48659c175a495a96edc39c823e5230ca6591d66238181d21e213",
+    "calibration4.json": "9be07d8100ff15df1472ff37204c485a29d6948505a1dcc0bd88215643051b70"
+  }
+}

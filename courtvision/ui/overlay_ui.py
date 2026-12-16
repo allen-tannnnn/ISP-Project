@@ -11,8 +11,8 @@ import streamlit as st
 
 from courtvision.ball_tracking import (
     bounces_to_court,
-    clean_ball_track,
     detect_bounces,
+    validated_ball_track,
 )
 from courtvision.overlay import render_overlay, validate_pose_df, validate_strokes
 from courtvision.video_io import VideoReadError, open_video
@@ -61,9 +61,7 @@ def _read_pose_detections(
     content: bytes,
     signature: str,
 ) -> pd.DataFrame:
-    if (
-        st.session_state.get("overlay_pose_csv_signature") == signature
-    ):
+    if st.session_state.get("overlay_pose_csv_signature") == signature:
         cached_error = st.session_state.get("overlay_pose_csv_error")
         if cached_error is not None:
             raise ValueError(cached_error)
@@ -157,18 +155,12 @@ def render_overlay_section(video_path, homography) -> None:
         key="overlay_pose_csv",
     )
     pose_content = (
-        uploaded_pose_file.getvalue()
-        if uploaded_pose_file is not None
-        else None
+        uploaded_pose_file.getvalue() if uploaded_pose_file is not None else None
     )
     pose_signature = (
-        hashlib.sha256(pose_content).hexdigest()
-        if pose_content is not None
-        else None
+        hashlib.sha256(pose_content).hexdigest() if pose_content is not None else None
     )
-    previous_pose_signature = st.session_state.get(
-        "overlay_pose_widget_signature"
-    )
+    previous_pose_signature = st.session_state.get("overlay_pose_widget_signature")
     if pose_signature != previous_pose_signature:
         if pose_signature is not None:
             st.session_state["overlay_show_pose"] = True
@@ -217,7 +209,10 @@ def render_overlay_section(video_path, homography) -> None:
         or st.session_state.get("overlay_ball_track_signature") != track_signature
     ):
         try:
-            ball_track = clean_ball_track(detections, fps=fps)
+            ball_track = validated_ball_track(
+                detections,
+                fps=fps,
+            )
         except (KeyError, TypeError, ValueError) as error:
             st.error(f"Could not clean ball track: {error}")
             return
@@ -307,6 +302,8 @@ def render_overlay_section(video_path, homography) -> None:
                 pose_df=pose_df if show_pose else None,
                 strokes=strokes if show_strokes else None,
                 progress_callback=update_progress,
+                raw_detections_df=detections,
+                homography=homography,
             )
         except (OSError, RuntimeError, TypeError, ValueError) as error:
             st.session_state.pop("overlay_result", None)
@@ -319,10 +316,7 @@ def render_overlay_section(video_path, homography) -> None:
             st.warning(result["warning"])
 
     overlay_path = st.session_state.get("overlay_result")
-    if (
-        overlay_path is not None
-        and Path(overlay_path).is_file()
-    ):
+    if overlay_path is not None and Path(overlay_path).is_file():
         st.video(overlay_path)
         st.download_button(
             "Download overlay video",

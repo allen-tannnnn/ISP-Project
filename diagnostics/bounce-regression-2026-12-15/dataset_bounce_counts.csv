@@ -1,0 +1,5 @@
+dataset,fps,rows,raw_detected,previous_eligible,previous_bounces,current_eligible_no_calibration,current_bounces_no_calibration,calibration,current_eligible_with_calibration,current_bounces_with_calibration
+ball_detections.csv,60,4501,3684,3957,51,3447,27,,,
+ball_detections2.csv,60,3718,3406,2933,21,1529,1,calibration2.json,823,1
+ball_detections3.csv,30,1800,1794,1791,67,548,10,,,
+ball_detections4.csv,30,1800,1800,1777,14,428,0,calibration4.json,422,0

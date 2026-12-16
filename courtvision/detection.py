@@ -31,6 +31,9 @@ class BallDetection(TypedDict):
     confidence: float
 
 
+BallCandidate = BallDetection
+
+
 POSE_KEYPOINT_NAMES = (
     "nose",
     "left_eye",
@@ -141,7 +144,7 @@ class PlayerDetector:
 
 
 class BallDetector:
-    """Detect the highest-confidence ball in a BGR frame."""
+    """Detect tennis-ball candidates in a BGR frame."""
 
     def __init__(
         self,
@@ -176,6 +179,20 @@ class BallDetector:
         imgsz: int | None = None,
     ) -> BallDetection | None:
         """Return the highest-confidence ball detection in original pixels."""
+        candidates = self.detect_ball_candidates(
+            frame_bgr,
+            conf=self.conf if conf is None else conf,
+            imgsz=imgsz,
+        )
+        return max(candidates, key=lambda item: item["confidence"], default=None)
+
+    def detect_ball_candidates(
+        self,
+        frame_bgr: np.ndarray,
+        conf: float = 0.01,
+        imgsz: int | None = None,
+    ) -> list[BallCandidate]:
+        """Return every post-NMS ball candidate in original frame pixels."""
         if (
             not isinstance(frame_bgr, np.ndarray)
             or frame_bgr.ndim != 3
@@ -187,32 +204,29 @@ class BallDetector:
 
         results = self.model.predict(
             source=frame_bgr,
-            conf=self.conf if conf is None else conf,
+            conf=conf,
             imgsz=self.imgsz if imgsz is None else imgsz,
             classes=None,
+            iou=0.7,
+            max_det=1000,
             device="cpu",
             verbose=False,
+            augment=False,
         )
-        best_detection: BallDetection | None = None
+        detections: list[BallCandidate] = []
         for result in results:
             if result.boxes is None:
                 continue
             for box in result.boxes:
-                confidence = float(box.conf[0])
-                if (
-                    best_detection is not None
-                    and confidence <= best_detection["confidence"]
-                ):
-                    continue
-                x1, y1, x2, y2 = (
-                    float(value) for value in box.xyxy[0].tolist()
+                x1, y1, x2, y2 = (float(value) for value in box.xyxy[0].tolist())
+                detections.append(
+                    {
+                        "center": ((x1 + x2) / 2.0, (y1 + y2) / 2.0),
+                        "bbox": (x1, y1, x2, y2),
+                        "confidence": float(box.conf[0]),
+                    }
                 )
-                best_detection = {
-                    "center": ((x1 + x2) / 2.0, (y1 + y2) / 2.0),
-                    "bbox": (x1, y1, x2, y2),
-                    "confidence": confidence,
-                }
-        return best_detection
+        return detections
 
 
 class PoseDetector:

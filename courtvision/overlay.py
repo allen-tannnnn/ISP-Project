@@ -7,13 +7,14 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Callable
 
 import cv2
 import numpy as np
 import pandas as pd
 
+from courtvision.calibration import draw_court_overlay
 from courtvision.detection import POSE_KEYPOINT_NAMES, POSE_SKELETON_EDGES
 
 _BALL_COLUMNS = ("frame_index", "x", "y", "status")
@@ -26,6 +27,10 @@ _POSE_COLUMNS = _POSE_BASE_COLUMNS + tuple(
     for column in (f"{name}_x", f"{name}_y", f"{name}_c")
 )
 _BALL_COLOR = (0, 255, 255)
+_RAW_BALL_COLOR = (255, 0, 255)
+_REJECTED_BALL_COLOR = (0, 0, 255)
+_PREDICTED_BALL_COLOR = (255, 128, 0)
+_INTERPOLATED_BALL_COLOR = (255, 255, 0)
 _PLAYER_COLORS = {"near": (255, 128, 0), "far": (255, 0, 255)}
 _POSE_COLORS = {"near": (255, 0, 0), "far": (0, 0, 255)}
 _BOUNCE_COLORS = {
@@ -91,9 +96,7 @@ def validate_strokes(
             if key == "peak_frame" and key not in event:
                 continue
             if type(event[key]) is not int:
-                raise ValueError(
-                    f"Stroke item {index} key '{key}' must be an integer."
-                )
+                raise ValueError(f"Stroke item {index} key '{key}' must be an integer.")
         if event["end_frame"] < event["start_frame"]:
             raise ValueError(
                 f"Stroke item {index} key 'end_frame' must be greater than "
@@ -109,9 +112,7 @@ def validate_strokes(
         except OverflowError:
             finite_confidence = False
         if not finite_confidence:
-            raise ValueError(
-                f"Stroke item {index} key 'conf' must be a finite number."
-            )
+            raise ValueError(f"Stroke item {index} key 'conf' must be a finite number.")
     return strokes
 
 
@@ -227,11 +228,7 @@ def _interpolate_pose_keypoint(
     time_s: float,
 ) -> tuple[float, float, float] | None:
     times, xs, ys, confidences = track
-    if (
-        not len(times)
-        or time_s < times[0]
-        or time_s > times[-1]
-    ):
+    if not len(times) or time_s < times[0] or time_s > times[-1]:
         return None
 
     right = int(np.searchsorted(times, time_s, side="left"))
@@ -346,10 +343,59 @@ def _ball_track(
     )
     statuses = ball_df["status"].fillna("missing").astype(str).str.lower()
     valid_status = (
-        (statuses != "missing")
-        & ~statuses.str.startswith("rejected")
+        (statuses != "missing") & ~statuses.str.startswith("rejected")
     ).to_numpy()
     return _make_track(frames, xs, ys, valid_status)
+
+
+def _raw_ball_diagnostics(
+    raw_df: pd.DataFrame | None,
+    diagnostics: Sequence[dict[str, object]] | None,
+) -> dict[int, list[dict[str, object]]]:
+    result: dict[int, list[dict[str, object]]] = {}
+    if diagnostics is not None:
+        for item in diagnostics:
+            try:
+                frame_index = int(item["frame_index"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            candidates = item.get("candidates", [])
+            if isinstance(candidates, list):
+                result[frame_index] = [
+                    candidate for candidate in candidates if isinstance(candidate, dict)
+                ]
+        return result
+    if raw_df is None or raw_df.empty:
+        return result
+    _validate_columns(
+        raw_df,
+        ("frame_index", "detected", "center_x_px", "center_y_px"),
+        "Raw ball",
+    )
+    for row in raw_df.itertuples(index=False):
+        values = row._asdict()
+        try:
+            is_detected = float(values.get("detected", 0)) == 1
+        except (TypeError, ValueError, OverflowError):
+            is_detected = False
+        if not is_detected:
+            continue
+        frame_index = int(values["frame_index"])
+        confidence = values.get("confidence")
+        if confidence is not None and pd.isna(confidence):
+            confidence = None
+        result[frame_index] = [
+            {
+                "center": [
+                    float(values["center_x_px"]),
+                    float(values["center_y_px"]),
+                ],
+                "confidence": confidence,
+                "decision": "raw",
+                "rejection_reason": None,
+            }
+        ]
+    return result
 
 
 def _player_tracks(
@@ -426,6 +472,9 @@ def render_overlay(
     progress_callback: Callable[[int, int], None] | None = None,
     pose_df: pd.DataFrame | None = None,
     strokes: list[dict[str, object]] | None = None,
+    raw_detections_df: pd.DataFrame | None = None,
+    ball_diagnostics: Sequence[dict[str, object]] | None = None,
+    homography: np.ndarray | None = None,
 ) -> dict[str, object]:
     """Render ball, player, bounce, pose, and optional stroke annotations."""
     stroke_events = validate_strokes(strokes)
@@ -487,11 +536,25 @@ def render_overlay(
             raise ValueError("The selected time range contains no video frames.")
 
         ball_track = _ball_track(ball_df) if ball_df is not None else None
+        raw_ball_frames = _raw_ball_diagnostics(
+            raw_detections_df,
+            ball_diagnostics,
+        )
+        ball_status_by_frame: dict[int, str] = {}
+        if ball_df is not None and "status" in ball_df:
+            frame_values = pd.to_numeric(
+                ball_df["frame_index"],
+                errors="coerce",
+            ).to_numpy(dtype=float, na_value=np.nan)
+            for frame_value, state in zip(
+                frame_values,
+                ball_df["status"].fillna("missing").astype(str),
+            ):
+                if np.isfinite(frame_value):
+                    ball_status_by_frame[int(frame_value)] = state.lower()
         player_tracks = _player_tracks(players_df) if players_df is not None else None
         pose_tracks = (
-            _pose_tracks(pose_df)
-            if pose_df is not None and not pose_df.empty
-            else None
+            _pose_tracks(pose_df) if pose_df is not None and not pose_df.empty else None
         )
         bounce_events = _bounce_events(bounces_df) if bounces_df is not None else []
 
@@ -531,16 +594,72 @@ def render_overlay(
                 if frame_index != start_frame:
                     ok, frame = capture.read()
                     if not ok or frame is None:
-                        raise RuntimeError(
-                            f"Could not read video frame {frame_index}."
-                        )
+                        raise RuntimeError(f"Could not read video frame {frame_index}.")
 
                 if scale < 1.0:
+                    if homography is not None:
+                        frame = draw_court_overlay(
+                            frame,
+                            homography,
+                            color=(0, 200, 255),
+                            thickness=1,
+                            show_labels=False,
+                        )
                     frame = cv2.resize(
                         frame,
                         (output_width, output_height),
                         interpolation=cv2.INTER_AREA,
                     )
+                elif homography is not None:
+                    frame = draw_court_overlay(
+                        frame,
+                        homography,
+                        color=(0, 200, 255),
+                        thickness=1,
+                        show_labels=False,
+                    )
+
+                for candidate in raw_ball_frames.get(frame_index, []):
+                    center = candidate.get("center")
+                    if not isinstance(center, (tuple, list)) or len(center) != 2:
+                        continue
+                    try:
+                        raw_center = (
+                            round(float(center[0]) * scale),
+                            round(float(center[1]) * scale),
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    decision = str(candidate.get("decision", "raw")).lower()
+                    rejected = decision == "rejected"
+                    color = _REJECTED_BALL_COLOR if rejected else _RAW_BALL_COLOR
+                    radius = max(2, round(4 * scale))
+                    cv2.circle(frame, raw_center, radius, color, thickness=1)
+                    if rejected:
+                        cv2.drawMarker(
+                            frame,
+                            raw_center,
+                            color,
+                            markerType=cv2.MARKER_TILTED_CROSS,
+                            markerSize=max(4, round(8 * scale)),
+                            thickness=1,
+                        )
+                    confidence = candidate.get("confidence")
+                    reason = candidate.get("rejection_reason")
+                    if confidence is not None:
+                        label = f"{float(confidence):.2f}"
+                        if reason:
+                            label += f" {str(reason)[:12]}"
+                        cv2.putText(
+                            frame,
+                            label,
+                            (max(0, raw_center[0] + radius), max(10, raw_center[1])),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            max(0.25, 0.3 * scale),
+                            color,
+                            1,
+                            cv2.LINE_AA,
+                        )
 
                 if ball_track is not None:
                     current_ball = _interpolate_position(
@@ -552,11 +671,7 @@ def render_overlay(
                         if trail_s > 0:
                             first_trail_frame = max(
                                 0,
-                                int(
-                                    math.ceil(
-                                        frame_index - trail_s * fps - 1e-9
-                                    )
-                                ),
+                                int(math.ceil(frame_index - trail_s * fps - 1e-9)),
                             )
                             for trail_frame in range(
                                 first_trail_frame,
@@ -584,13 +699,44 @@ def render_overlay(
                         center = tuple(
                             int(round(value * scale)) for value in current_ball
                         )
+                        current_status = ball_status_by_frame.get(
+                            frame_index,
+                            "interpolated",
+                        )
+                        ball_color = {
+                            "predicted": _PREDICTED_BALL_COLOR,
+                            "interpolated": _INTERPOLATED_BALL_COLOR,
+                        }.get(current_status, _BALL_COLOR)
                         cv2.circle(
                             frame,
                             center,
                             max(2, int(round(5 * scale))),
-                            _BALL_COLOR,
-                            thickness=cv2.FILLED,
+                            ball_color,
+                            thickness=(
+                                max(1, int(round(2 * scale)))
+                                if current_status == "predicted"
+                                else cv2.FILLED
+                            ),
                         )
+
+                if (
+                    raw_detections_df is not None
+                    or ball_diagnostics is not None
+                    or homography is not None
+                ):
+                    cv2.putText(
+                        frame,
+                        "raw magenta | rejected red | accepted yellow | interpolated cyan | predicted orange",
+                        (
+                            max(4, round(8 * scale)),
+                            max(12, round(18 * scale)),
+                        ),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        max(0.25, 0.35 * scale),
+                        (255, 255, 255),
+                        1,
+                        cv2.LINE_AA,
+                    )
 
                 if player_tracks is not None:
                     for side, track in player_tracks.items():
@@ -601,9 +747,7 @@ def render_overlay(
                         )
                         if position is None:
                             continue
-                        center = tuple(
-                            int(round(value * scale)) for value in position
-                        )
+                        center = tuple(int(round(value * scale)) for value in position)
                         cv2.circle(
                             frame,
                             center,
@@ -746,7 +890,9 @@ def render_overlay(
                     timeout=120,
                 )
             except subprocess.TimeoutExpired as error:
-                raise RuntimeError("ffmpeg timed out while encoding the overlay.") from error
+                raise RuntimeError(
+                    "ffmpeg timed out while encoding the overlay."
+                ) from error
             if (
                 completed.returncode != 0
                 or not encoded_path.is_file()

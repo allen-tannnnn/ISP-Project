@@ -10,12 +10,11 @@ import streamlit as st
 from courtvision.analysis import HEATMAP_MARGIN_X_FT, HEATMAP_MARGIN_Y_FT
 from courtvision.ball_tracking import (
     bounces_to_court,
-    clean_ball_track,
     detect_bounces,
     estimate_speeds,
+    validated_ball_track,
 )
 from courtvision.calibration import court_to_diagram, draw_top_down_court
-
 
 _REQUIRED_COLUMNS = {
     "frame_index",
@@ -112,7 +111,10 @@ def render_bounce_map() -> None:
         fps = float(np.median(fps_values)) if fps_values.size else 60.0
 
         try:
-            cleaned = clean_ball_track(detections, fps=fps)
+            cleaned = validated_ball_track(
+                detections,
+                fps=fps,
+            )
             candidates = detect_bounces(cleaned)
         except (KeyError, TypeError, ValueError) as error:
             st.error(f"Could not detect ball bounces: {error}")
@@ -183,9 +185,7 @@ def render_bounce_map() -> None:
         calls,
     ):
         if not np.isfinite((court_x, court_y)).all() or not (
-            -HEATMAP_MARGIN_X_FT
-            <= court_x
-            <= 36.0 + HEATMAP_MARGIN_X_FT
+            -HEATMAP_MARGIN_X_FT <= court_x <= 36.0 + HEATMAP_MARGIN_X_FT
             and -HEATMAP_MARGIN_Y_FT <= court_y <= 78.0
         ):
             continue
