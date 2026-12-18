@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from courtvision.stages import strokes as strokes_stage
 from scripts import extract_strokes
 
 
@@ -32,11 +33,11 @@ def test_best_stroke_detection_chooses_closest_supported_class():
         ]
     )
 
-    assert extract_strokes._best_stroke_detection(result) == ("forehand", 0.72)
+    assert strokes_stage._best_stroke_detection(result) == ("forehand", 0.72)
 
 
 def test_merge_detections_groups_same_stroke_within_eighteen_frames():
-    events = extract_strokes._merge_detections(
+    events = strokes_stage._merge_detections(
         [
             (2, "backhand", 0.7234),
             (20, "backhand", 0.9546),
@@ -67,7 +68,7 @@ def test_merge_detections_groups_same_stroke_within_eighteen_frames():
 
 
 def test_merge_detections_uses_configured_frame_gap():
-    events = extract_strokes._merge_detections(
+    events = strokes_stage._merge_detections(
         [
             (2, "forehand", 0.8),
             (6, "forehand", 0.9),
@@ -147,11 +148,11 @@ def test_empty_detections_write_an_empty_json_list(tmp_path, monkeypatch):
             return iter([])
 
     monkeypatch.setattr(
-        extract_strokes.cv2,
+        strokes_stage.cv2,
         "VideoCapture",
         lambda _path: Capture(),
     )
-    monkeypatch.setattr(extract_strokes, "YOLO", Model)
+    monkeypatch.setattr(strokes_stage, "YOLO", Model)
     args = Namespace(
         video=str(video_path),
         model=str(model_path),

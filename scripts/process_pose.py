@@ -1,35 +1,17 @@
 """Extract court-filtered player poses from a video into a CSV file."""
 
 import argparse
-import csv
-import json
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from courtvision.calibration import calibration_from_dict
-from courtvision.detection import (
-    POSE_KEYPOINT_NAMES,
-    PoseDetector,
-    classify_pose_players,
+from courtvision.stages.pose import (
+    CalibrationLoadError,
+    OutputDirectoryError,
+    run_pose,
 )
-from courtvision.video_io import VideoReadError, iter_frames, open_video
-
-RESULT_COLUMNS = [
-    "frame_index",
-    "time_sec",
-    "side",
-    "court_x_ft",
-    "court_y_ft",
-    "foot_source",
-    *[
-        column
-        for name in POSE_KEYPOINT_NAMES
-        for column in (f"{name}_x", f"{name}_y", f"{name}_c")
-    ],
-]
+from courtvision.video_io import VideoReadError
 
 
 def _positive_int(value: str) -> int:
@@ -46,9 +28,7 @@ def _confidence(value: str) -> float:
     try:
         confidence = float(value)
     except ValueError as error:
-        raise argparse.ArgumentTypeError(
-            "must be a number between 0 and 1"
-        ) from error
+        raise argparse.ArgumentTypeError("must be a number between 0 and 1") from error
     if not 0 <= confidence <= 1:
         raise argparse.ArgumentTypeError("must be between 0 and 1")
     return confidence
@@ -64,105 +44,39 @@ def _run(args: argparse.Namespace) -> int:
         )
         return 1
 
+    def report_progress(done, _, message):
+        if done % 50 == 0:
+            print(message)
+
     try:
-        calibration_data = json.loads(
-            Path(args.calibration).read_text(encoding="utf-8")
+        result = run_pose(
+            args.video,
+            args.calibration,
+            args.out,
+            args.step,
+            args.conf,
+            args.imgsz,
+            progress_callback=report_progress,
+            force=args.force,
         )
-        calibration = calibration_from_dict(calibration_data)
-    except (OSError, json.JSONDecodeError, ValueError) as error:
+    except CalibrationLoadError as error:
         print(
             f"Error: could not load calibration '{args.calibration}': {error}",
             file=sys.stderr,
         )
         return 1
-
-    try:
-        capture, metadata = open_video(args.video)
     except VideoReadError as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
-
-    try:
-        detector = PoseDetector(conf=args.conf, imgsz=args.imgsz)
     except RuntimeError as error:
-        capture.release()
         print(f"Error: could not load pose model: {error}", file=sys.stderr)
         return 1
-
-    try:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as error:
-        capture.release()
+    except OutputDirectoryError as error:
         print(
-            f"Error: could not create output folder "
-            f"'{output_path.parent}': {error}",
+            f"Error: could not create output folder '{output_path.parent}': {error}",
             file=sys.stderr,
         )
         return 1
-
-    processed_frames = 0
-    rows_written = 0
-    skipped_poses = 0
-    interrupted = False
-    started_at = time.perf_counter()
-    open_mode = "w" if args.force else "x"
-    try:
-        with output_path.open(
-            open_mode,
-            newline="",
-            encoding="utf-8",
-        ) as output_file:
-            writer = csv.DictWriter(output_file, fieldnames=RESULT_COLUMNS)
-            writer.writeheader()
-            output_file.flush()
-            try:
-                for frame_index, frame in iter_frames(
-                    capture,
-                    skip_n=args.step,
-                ):
-                    poses = detector.detect_poses(frame)
-                    kept, _excluded, skipped = classify_pose_players(
-                        poses,
-                        calibration["H"],
-                    )
-                    skipped_poses += len(skipped)
-
-                    for pose in kept:
-                        row = {
-                            "frame_index": frame_index,
-                            "time_sec": frame_index / metadata.fps,
-                            "side": pose["side"],
-                            "court_x_ft": pose["court_x_ft"],
-                            "court_y_ft": pose["court_y_ft"],
-                            "foot_source": pose["foot_source"],
-                        }
-                        keypoints = pose.get("keypoints", {})
-                        for name in POSE_KEYPOINT_NAMES:
-                            point = keypoints.get(name)
-                            if point is None:
-                                row[f"{name}_x"] = ""
-                                row[f"{name}_y"] = ""
-                                row[f"{name}_c"] = ""
-                            else:
-                                x, y, confidence = point
-                                row[f"{name}_x"] = x
-                                row[f"{name}_y"] = y
-                                row[f"{name}_c"] = confidence
-                        writer.writerow(row)
-                        rows_written += 1
-                        if rows_written % 50 == 0:
-                            output_file.flush()
-
-                    processed_frames += 1
-                    if processed_frames % 50 == 0:
-                        print(
-                            f"Processed {processed_frames} frames "
-                            f"(frame {frame_index})."
-                        )
-            except KeyboardInterrupt:
-                interrupted = True
-            finally:
-                output_file.flush()
     except FileExistsError:
         print(
             f"Error: refusing to overwrite '{output_path}'. "
@@ -176,17 +90,16 @@ def _run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    finally:
-        capture.release()
 
-    elapsed = time.perf_counter() - started_at
+    processed_frames = result["frames_processed"]
+    elapsed = result["elapsed_seconds"]
     print(f"Frames processed: {processed_frames}")
-    print(f"Poses skipped because court mapping failed: {skipped_poses}")
-    print(f"Rows written: {rows_written}")
+    print(f"Poses skipped because court mapping failed: {result['skipped_poses']}")
+    print(f"Rows written: {result['rows_written']}")
     print(f"Total time: {elapsed:.2f} seconds")
     fps = processed_frames / elapsed if elapsed > 0 else 0.0
     print(f"Processing rate: {fps:.2f} frames/second")
-    if interrupted:
+    if result["interrupted"]:
         print("Interrupted; partial results were saved.")
     else:
         print(f"Results saved to '{output_path}'.")

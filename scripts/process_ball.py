@@ -1,27 +1,14 @@
 import argparse
-import csv
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from courtvision.detection import BallDetector
-from courtvision.video_io import VideoReadError, iter_frames, open_video
-
-
-RESULT_COLUMNS = [
-    "frame_index",
-    "time_sec",
-    "detected",
-    "confidence",
-    "center_x_px",
-    "center_y_px",
-    "bbox_x1",
-    "bbox_y1",
-    "bbox_x2",
-    "bbox_y2",
-]
+from courtvision.stages.ball import (
+    OutputDirectoryError,
+    run_ball,
+)
+from courtvision.video_io import VideoReadError
 
 
 def _positive_int(value: str) -> int:
@@ -54,105 +41,61 @@ def _run(args: argparse.Namespace) -> int:
         )
         return 1
 
+    def report_progress(done, _, message):
+        if done % 50 == 0:
+            print(message)
+
     try:
-        capture, metadata = open_video(args.video)
+        result = run_ball(
+            args.video,
+            args.out,
+            args.step,
+            args.conf,
+            args.imgsz,
+            args.model,
+            start_s=args.start_s,
+            end_s=args.end_s,
+            progress_callback=report_progress,
+            force=args.force,
+        )
     except VideoReadError as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
-
-    try:
-        detector = BallDetector(
-            model_path=args.model,
-            conf=args.conf,
-            imgsz=args.imgsz,
-        )
     except RuntimeError as error:
-        capture.release()
         print(f"Error: {error}", file=sys.stderr)
         return 1
-
-    try:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as error:
-        capture.release()
+    except OutputDirectoryError as error:
         print(
-            f"Error: could not create output folder "
-            f"'{output_path.parent}': {error}",
+            f"Error: could not create output folder '{output_path.parent}': {error}",
             file=sys.stderr,
         )
         return 1
-
-    processed = 0
-    skipped = 0
-    interrupted = False
-    started_at = time.perf_counter()
-    try:
-        with output_path.open("w", newline="", encoding="utf-8") as output_file:
-            writer = csv.DictWriter(output_file, fieldnames=RESULT_COLUMNS)
-            writer.writeheader()
-            output_file.flush()
-            try:
-                for frame_index, frame in iter_frames(
-                    capture,
-                    skip_n=args.step,
-                ):
-                    detection = detector.detect_ball(frame)
-                    if detection is None:
-                        row = {
-                            "frame_index": frame_index,
-                            "time_sec": frame_index / metadata.fps,
-                            "detected": 0,
-                            "confidence": "",
-                            "center_x_px": "",
-                            "center_y_px": "",
-                            "bbox_x1": "",
-                            "bbox_y1": "",
-                            "bbox_x2": "",
-                            "bbox_y2": "",
-                        }
-                    else:
-                        x1, y1, x2, y2 = detection["bbox"]
-                        center_x, center_y = detection["center"]
-                        row = {
-                            "frame_index": frame_index,
-                            "time_sec": frame_index / metadata.fps,
-                            "detected": 1,
-                            "confidence": detection["confidence"],
-                            "center_x_px": center_x,
-                            "center_y_px": center_y,
-                            "bbox_x1": x1,
-                            "bbox_y1": y1,
-                            "bbox_x2": x2,
-                            "bbox_y2": y2,
-                        }
-
-                    writer.writerow(row)
-                    processed += 1
-                    if processed % 50 == 0:
-                        output_file.flush()
-                        print(f"Processed {processed} frames.")
-            except KeyboardInterrupt:
-                interrupted = True
-            finally:
-                output_file.flush()
-    except OSError as error:
-        print(f"Error: could not write output CSV '{output_path}': {error}", file=sys.stderr)
-        capture.release()
+    except FileExistsError:
+        print(
+            f"Error: refusing to overwrite '{output_path}'. "
+            "Pass --force to replace it.",
+            file=sys.stderr,
+        )
         return 1
-    finally:
-        capture.release()
+    except OSError as error:
+        print(
+            f"Error: could not write output CSV '{output_path}': {error}",
+            file=sys.stderr,
+        )
+        return 1
+    except ValueError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
 
-    if not interrupted:
-        expected = (metadata.frame_count + args.step - 1) // args.step
-        skipped = max(0, expected - processed)
-
-    elapsed = time.perf_counter() - started_at
-    print(f"Frames saved: {processed}")
+    processed = result["frames_processed"]
+    skipped = result["frames_skipped"]
+    elapsed = result["elapsed_seconds"]
+    print(f"Frames saved: {result['rows_written']}")
     print(f"Frames skipped due to read failures: {skipped}")
     print(f"Total time: {elapsed:.2f} seconds")
     fps = processed / elapsed if elapsed > 0 else 0.0
     print(f"Processing rate: {fps:.2f} frames/second")
-    if interrupted:
+    if result["interrupted"]:
         print("Interrupted; partial results were saved.")
     else:
         print(f"Results saved to '{output_path}'.")
@@ -170,6 +113,8 @@ def main() -> int:
     parser.add_argument("--conf", type=_confidence, default=0.15)
     parser.add_argument("--imgsz", type=_positive_int, default=1280)
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--start-s", type=float, default=None)
+    parser.add_argument("--end-s", type=float, default=None)
     return _run(parser.parse_args())
 
 

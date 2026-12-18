@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from courtvision.calibration import calibration_to_dict
+from courtvision.stages import pose as pose_stage
 from courtvision.video_io import VideoMeta
 from scripts import process_pose
 
@@ -75,12 +76,12 @@ def test_process_pose_writes_original_frame_indices_and_blank_keypoints(
     }
 
     monkeypatch.setattr(
-        process_pose,
+        pose_stage,
         "open_video",
         lambda _path: (capture, metadata),
     )
     monkeypatch.setattr(
-        process_pose,
+        pose_stage,
         "iter_frames",
         lambda _capture, skip_n: iter([(0, frame), (4, frame)]),
     )
@@ -92,7 +93,7 @@ def test_process_pose_writes_original_frame_indices_and_blank_keypoints(
         def detect_poses(self, _frame):
             return [pose]
 
-    monkeypatch.setattr(process_pose, "PoseDetector", Detector)
+    monkeypatch.setattr(pose_stage, "PoseDetector", Detector)
 
     result = process_pose._run(_args(calibration_path, output_path))
 
@@ -100,7 +101,7 @@ def test_process_pose_writes_original_frame_indices_and_blank_keypoints(
     assert capture.released
     with output_path.open(newline="", encoding="utf-8") as file:
         reader = csv.DictReader(file)
-        assert reader.fieldnames == process_pose.RESULT_COLUMNS
+        assert reader.fieldnames == pose_stage.RESULT_COLUMNS
         rows = list(reader)
     assert [row["frame_index"] for row in rows] == ["0", "4"]
     assert [row["time_sec"] for row in rows] == ["0.0", "2.0"]
@@ -149,7 +150,7 @@ def test_process_pose_saves_partial_csv_on_keyboard_interrupt(
     }
 
     monkeypatch.setattr(
-        process_pose,
+        pose_stage,
         "open_video",
         lambda _path: (capture, metadata),
     )
@@ -158,7 +159,7 @@ def test_process_pose_saves_partial_csv_on_keyboard_interrupt(
         yield 0, frame
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(process_pose, "iter_frames", interrupted_frames)
+    monkeypatch.setattr(pose_stage, "iter_frames", interrupted_frames)
 
     class Detector:
         def __init__(self, **_kwargs):
@@ -167,7 +168,7 @@ def test_process_pose_saves_partial_csv_on_keyboard_interrupt(
         def detect_poses(self, _frame):
             return [pose]
 
-    monkeypatch.setattr(process_pose, "PoseDetector", Detector)
+    monkeypatch.setattr(pose_stage, "PoseDetector", Detector)
 
     result = process_pose._run(_args(calibration_path, output_path))
 
