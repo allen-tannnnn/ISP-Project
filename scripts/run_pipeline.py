@@ -1,0 +1,325 @@
+"""Run or resume a pipeline job in a separate process."""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+import traceback
+from datetime import UTC, datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from courtvision import pipeline
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _current_process_creation_time() -> int:
+    import ctypes
+    from ctypes import wintypes
+
+    class FileTime(ctypes.Structure):
+        _fields_ = (
+            ("low", wintypes.DWORD),
+            ("high", wintypes.DWORD),
+        )
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.argtypes = ()
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessTimes.argtypes = (
+        wintypes.HANDLE,
+        ctypes.POINTER(FileTime),
+        ctypes.POINTER(FileTime),
+        ctypes.POINTER(FileTime),
+        ctypes.POINTER(FileTime),
+    )
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    creation_time = FileTime()
+    exit_time = FileTime()
+    kernel_time = FileTime()
+    user_time = FileTime()
+    if not kernel32.GetProcessTimes(
+        kernel32.GetCurrentProcess(),
+        ctypes.byref(creation_time),
+        ctypes.byref(exit_time),
+        ctypes.byref(kernel_time),
+        ctypes.byref(user_time),
+    ):
+        error_code = ctypes.get_last_error()
+        raise OSError(error_code, ctypes.FormatError(error_code))
+    return (creation_time.high << 32) | creation_time.low
+
+
+def _hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as input_file:
+        while True:
+            chunk = input_file.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _write_progress(path: Path, progress: dict[str, object]) -> None:
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=".progress-",
+            suffix=".tmp",
+            delete=False,
+        ) as output_file:
+            temporary_path = Path(output_file.name)
+            json.dump(progress, output_file, indent=2, sort_keys=True)
+            output_file.write("\n")
+            output_file.flush()
+            os.fsync(output_file.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+
+
+def _write_heartbeat(path: Path, creation_time: int | None) -> None:
+    _write_progress(
+        path,
+        {
+            "worker_pid": os.getpid(),
+            "worker_creation_time": creation_time,
+            "updated_at": _utc_now(),
+        },
+    )
+
+
+def _current_stage(job_dir: Path) -> str | None:
+    manifest_path = job_dir / pipeline.MANIFEST_NAME
+    if not manifest_path.is_file():
+        return None
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    stages = manifest.get("stages")
+    if not isinstance(stages, dict):
+        return None
+    running = [
+        name
+        for name, stage in stages.items()
+        if isinstance(name, str)
+        and isinstance(stage, dict)
+        and stage.get("status") == "running"
+    ]
+    return running[0] if len(running) == 1 else None
+
+
+def _read_progress(path: Path) -> dict[str, object]:
+    try:
+        progress = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        progress = {}
+    if not isinstance(progress, dict):
+        raise TypeError(f"{path.name} must contain a JSON object.")
+    return progress
+
+
+def _safe_staging_dir(path: Path | None, jobs_root: Path) -> Path | None:
+    if path is None:
+        return None
+    pending_root = (jobs_root / ".pending").resolve()
+    resolved_path = path.resolve()
+    if resolved_path.parent != pending_root or not resolved_path.name.startswith(
+        "job-"
+    ):
+        raise ValueError(
+            "Staging directory must be a generated child of data/jobs/.pending."
+        )
+    return resolved_path
+
+
+def run_job(
+    mode: str,
+    job_id: str,
+    jobs_root: Path,
+    video_path: Path | None = None,
+    calibration_path: Path | None = None,
+    staging_dir: Path | None = None,
+) -> int:
+    job_dir = jobs_root / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    progress_path = job_dir / "progress.json"
+    heartbeat_path = job_dir / "worker.heartbeat"
+    progress = _read_progress(progress_path)
+    if not progress:
+        progress = {
+            "job_id": job_id,
+            "status": "running",
+            "worker_pid": os.getpid(),
+            "stage": "starting",
+            "done": 0,
+            "total": 0,
+            "message": "Worker started.",
+            "attempt_started_at": _utc_now(),
+            "updated_at": _utc_now(),
+            "error": None,
+        }
+        _write_progress(progress_path, progress)
+    worker_creation_time = None
+    if os.name == "nt":
+        try:
+            worker_creation_time = _current_process_creation_time()
+        except OSError as error:
+            print(
+                f"Could not read worker process identity: {error}",
+                file=sys.stderr,
+            )
+
+    def report_progress(done: int, total: int, message: str) -> None:
+        _write_heartbeat(heartbeat_path, worker_creation_time)
+        current_stage = _current_stage(job_dir)
+        current_progress = _read_progress(progress_path)
+        if not current_progress:
+            current_progress = progress
+        current_progress.update(
+            status="running",
+            worker_pid=os.getpid(),
+            worker_creation_time=worker_creation_time,
+            job_id=job_id,
+            error=None,
+        )
+        current_progress.update(
+            stage=current_stage or current_progress.get("stage", "processing"),
+            done=done,
+            total=total,
+            message=message,
+            updated_at=_utc_now(),
+        )
+        _write_progress(progress_path, current_progress)
+
+    try:
+        _write_heartbeat(heartbeat_path, worker_creation_time)
+        if mode == "run":
+            if video_path is None or calibration_path is None:
+                raise ValueError("Run mode requires video and calibration paths.")
+            actual_job_id = _hash_file(video_path)
+            if actual_job_id != job_id:
+                raise ValueError(
+                    "The staged video content does not match the requested job ID."
+                )
+            result = pipeline.run_pipeline(
+                video_path,
+                calibration_path,
+                jobs_root,
+                progress_callback=report_progress,
+            )
+        elif mode == "resume":
+            manifest_path = job_dir / pipeline.MANIFEST_NAME
+            if manifest_path.is_file():
+                result = pipeline.resume_pipeline(
+                    job_id,
+                    jobs_root,
+                    progress_callback=report_progress,
+                )
+            else:
+                if video_path is None or calibration_path is None:
+                    raise FileNotFoundError(
+                        "No job manifest or staged inputs are available to resume."
+                    )
+                actual_job_id = _hash_file(video_path)
+                if actual_job_id != job_id:
+                    raise ValueError(
+                        "The staged video content does not match the requested job ID."
+                    )
+                result = pipeline.run_pipeline(
+                    video_path,
+                    calibration_path,
+                    jobs_root,
+                    progress_callback=report_progress,
+                )
+        else:
+            raise ValueError(f"Unsupported worker mode: {mode}")
+    except pipeline.JobAlreadyRunningError as error:
+        print(f"Job is already running: {error}", file=sys.stderr)
+        return 2
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        KeyError,
+        ImportError,
+        AttributeError,
+    ) as error:
+        progress = _read_progress(progress_path) or progress
+        progress.update(
+            status="failed",
+            worker_pid=os.getpid(),
+            worker_creation_time=worker_creation_time,
+            message="Processing failed.",
+            updated_at=_utc_now(),
+            finished_at=_utc_now(),
+            error={"type": type(error).__name__, "message": str(error)},
+        )
+        _write_progress(progress_path, progress)
+        traceback.print_exc()
+        return 1
+    else:
+        progress = _read_progress(progress_path) or progress
+        progress.update(
+            status="completed",
+            worker_pid=os.getpid(),
+            worker_creation_time=worker_creation_time,
+            stage=None,
+            done=1,
+            total=1,
+            message="All processing stages completed.",
+            updated_at=_utc_now(),
+            finished_at=_utc_now(),
+            error=None,
+        )
+        progress["job_id"] = result["job_id"]
+        _write_progress(progress_path, progress)
+        return 0
+    finally:
+        if (
+            staging_dir is not None
+            and staging_dir.exists()
+            and (job_dir / pipeline.MANIFEST_NAME).is_file()
+        ):
+            shutil.rmtree(staging_dir)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("run", "resume"))
+    parser.add_argument("--job-id", required=True)
+    parser.add_argument("--jobs-root", type=Path, default=Path("data/jobs"))
+    parser.add_argument("--video", type=Path)
+    parser.add_argument("--calibration", type=Path)
+    parser.add_argument("--staging-dir", type=Path)
+    args = parser.parse_args(argv)
+
+    jobs_root = args.jobs_root.resolve()
+    try:
+        staging_dir = _safe_staging_dir(args.staging_dir, jobs_root)
+        return run_job(
+            args.mode,
+            args.job_id,
+            jobs_root,
+            args.video,
+            args.calibration,
+            staging_dir,
+        )
+    except (OSError, RuntimeError, ValueError, TypeError) as error:
+        print(f"{type(error).__name__}: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
