@@ -35,7 +35,9 @@ def _result_signature(upload, homography: np.ndarray) -> tuple[str, str, str]:
     return upload.name, csv_digest, homography_digest
 
 
-def _detect_bounce_candidates(detections: pd.DataFrame) -> pd.DataFrame:
+def _prepare_bounce_data(
+    detections: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     missing_columns = _REQUIRED_COLUMNS.difference(detections.columns)
     if missing_columns:
         raise ValueError(
@@ -55,7 +57,12 @@ def _detect_bounce_candidates(detections: pd.DataFrame) -> pd.DataFrame:
     fps_values = fps_values[np.isfinite(fps_values) & (fps_values > 0)]
     fps = float(np.median(fps_values)) if fps_values.size else 60.0
     cleaned = clean_ball_track(detections, fps=fps)
-    return detect_bounces(cleaned)
+    return cleaned, detect_bounces(cleaned)
+
+
+def _detect_bounce_candidates(detections: pd.DataFrame) -> pd.DataFrame:
+    _, candidates = _prepare_bounce_data(detections)
+    return candidates
 
 
 def render_bounce_map() -> None:

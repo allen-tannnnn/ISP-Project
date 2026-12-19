@@ -1,6 +1,8 @@
 import hashlib
 import json
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -117,18 +119,21 @@ def test_windows_pid_must_match_persisted_creation_time(monkeypatch):
 
     assert pipeline_ui._pid_is_alive(4321, 987654)
     assert not pipeline_ui._pid_is_alive(4321, 123456)
-    assert not pipeline_ui._pid_is_alive(4321)
+    assert pipeline_ui._pid_state(4321) is pipeline_ui._ProcessState.UNKNOWN
 
 
-def test_windows_old_job_without_identity_is_not_assumed_alive(monkeypatch):
+def test_windows_access_denied_process_query_is_unknown(monkeypatch):
     monkeypatch.setattr(pipeline_ui.os, "name", "nt")
     monkeypatch.setattr(
         pipeline_ui,
         "_windows_process_creation_time",
-        lambda _process_id: 987654,
+        lambda _process_id: (_ for _ in ()).throw(
+            PermissionError(5, "Access is denied.")
+        ),
     )
 
-    assert not pipeline_ui._pid_is_alive(4321, None)
+    assert pipeline_ui._pid_state(4321, 987654) is pipeline_ui._ProcessState.UNKNOWN
+    assert pipeline_ui._pid_is_alive(4321, 987654)
 
 
 def test_windows_worker_identity_can_be_recovered_from_heartbeat(
@@ -354,6 +359,12 @@ def _streamlit_spy(monkeypatch):
             image=record("image"),
             error=record("error"),
             info=record("info"),
+            warning=record("warning"),
+            video=record("video"),
+            progress=record("progress"),
+            button=lambda *args, **kwargs: (
+                calls.append(("button", args, kwargs)) or False
+            ),
             session_state={},
         ),
     )
@@ -386,7 +397,7 @@ def test_completed_results_render_heatmap_after_existing_outputs_and_downloads(
     read_paths = []
 
     def track_read_csv(path, *args, **kwargs):
-        read_paths.append(path)
+        read_paths.append(path.getvalue().replace(b"\r\n", b"\n"))
         return original_read_csv(path, *args, **kwargs)
 
     monkeypatch.setattr(pipeline_ui.pd, "read_csv", track_read_csv)
@@ -420,10 +431,19 @@ def test_completed_results_render_heatmap_after_existing_outputs_and_downloads(
     assert [call[0] for call in calls].count("dataframe") == 2
     pose_dataframe = [call[1][0] for call in calls if call[0] == "dataframe"][-1]
     assert heatmap_inputs == [pose_dataframe]
-    assert read_paths.count(job_dir / "saved-poses.csv") == 1
+    assert read_paths.count(pose_data.encode()) == 1
     subheaders = [call[1][0] for call in calls if call[0] == "subheader"]
-    assert subheaders[-2:] == ["Player heatmap", "Bounce map"]
-    assert calls[-3][0] == "image"
+    assert subheaders[-3:] == [
+        "Player heatmap",
+        "Bounce map",
+        "Annotated overlay",
+    ]
+    image_index = next(index for index, call in enumerate(calls) if call[0] == "image")
+    assert image_index < next(
+        index
+        for index, call in enumerate(calls)
+        if call[0] == "subheader" and call[1][0] == "Bounce map"
+    )
 
 
 def test_heatmap_uses_fallback_fps_when_timestamps_are_unusable(
@@ -593,7 +613,7 @@ def _valid_saved_calibration():
             "doubles_corners",
             (36, 78),
         )
-    ).encode("utf-8")
+    ).encode()
 
 
 def _write_bounce_job(
@@ -654,20 +674,20 @@ def test_pipeline_bounce_map_reuses_ball_dataframe_and_reads_csv_once(
     rendered = []
 
     def track_read_csv(path, *args, **kwargs):
-        reads.append(path)
+        reads.append(path.getvalue())
         data = original_read_csv(path, *args, **kwargs)
         loaded_data.append(data)
         return data
 
-    def detect(data):
+    def prepare(data):
         candidate_inputs.append(data)
-        return pipeline_ui.pd.DataFrame(
+        return data, pipeline_ui.pd.DataFrame(
             columns=("frame_index", "time_sec", "x_px", "y_px")
         )
 
     mapped_bounces = pipeline_ui.pd.DataFrame()
     monkeypatch.setattr(pipeline_ui.pd, "read_csv", track_read_csv)
-    monkeypatch.setattr(pipeline_ui, "_detect_bounce_candidates", detect)
+    monkeypatch.setattr(pipeline_ui, "_prepare_bounce_data", prepare)
     monkeypatch.setattr(
         pipeline_ui,
         "bounces_to_court",
@@ -681,7 +701,7 @@ def test_pipeline_bounce_map_reuses_ball_dataframe_and_reads_csv_once(
 
     pipeline_ui._render_results(job_id, manifest)
 
-    assert reads == [tmp_path / job_id / "ball_detections.csv"]
+    assert reads == [_BOUNCE_CSV.encode()]
     assert candidate_inputs == [loaded_data[0]]
     assert rendered == [
         (
@@ -702,11 +722,14 @@ def test_pipeline_bounce_results_are_cached_across_renders(tmp_path, monkeypatch
     render_calls = []
     monkeypatch.setattr(
         pipeline_ui,
-        "_detect_bounce_candidates",
+        "_prepare_bounce_data",
         lambda _data: (
             detect_calls.append(True)
-            or pipeline_ui.pd.DataFrame(
-                columns=("frame_index", "time_sec", "x_px", "y_px")
+            or (
+                pipeline_ui.pd.DataFrame(columns=("frame_index", "x", "y", "status")),
+                pipeline_ui.pd.DataFrame(
+                    columns=("frame_index", "time_sec", "x_px", "y_px")
+                ),
             )
         ),
     )
@@ -813,11 +836,14 @@ def test_ball_output_hash_change_invalidates_cached_bounce_results(
     detect_calls = []
     monkeypatch.setattr(
         pipeline_ui,
-        "_detect_bounce_candidates",
+        "_prepare_bounce_data",
         lambda _data: (
             detect_calls.append(True)
-            or pipeline_ui.pd.DataFrame(
-                columns=("frame_index", "time_sec", "x_px", "y_px")
+            or (
+                pipeline_ui.pd.DataFrame(columns=("frame_index", "x", "y", "status")),
+                pipeline_ui.pd.DataFrame(
+                    columns=("frame_index", "time_sec", "x_px", "y_px")
+                ),
             )
         ),
     )
@@ -844,15 +870,18 @@ def test_failed_bounce_detection_is_not_cached(tmp_path, monkeypatch):
     detect_calls = []
     rendered = []
 
-    def detect(_data):
+    def prepare(_data):
         detect_calls.append(True)
         if len(detect_calls) == 1:
             raise ValueError("temporary failure")
-        return pipeline_ui.pd.DataFrame(
-            columns=("frame_index", "time_sec", "x_px", "y_px")
+        return (
+            pipeline_ui.pd.DataFrame(columns=("frame_index", "x", "y", "status")),
+            pipeline_ui.pd.DataFrame(
+                columns=("frame_index", "time_sec", "x_px", "y_px")
+            ),
         )
 
-    monkeypatch.setattr(pipeline_ui, "_detect_bounce_candidates", detect)
+    monkeypatch.setattr(pipeline_ui, "_prepare_bounce_data", prepare)
     monkeypatch.setattr(
         pipeline_ui,
         "bounces_to_court",
@@ -883,9 +912,12 @@ def test_bounce_render_failure_does_not_remove_existing_results(
     calls = _streamlit_spy(monkeypatch)
     monkeypatch.setattr(
         pipeline_ui,
-        "_detect_bounce_candidates",
-        lambda _data: pipeline_ui.pd.DataFrame(
-            columns=("frame_index", "time_sec", "x_px", "y_px")
+        "_prepare_bounce_data",
+        lambda _data: (
+            pipeline_ui.pd.DataFrame(columns=("frame_index", "x", "y", "status")),
+            pipeline_ui.pd.DataFrame(
+                columns=("frame_index", "time_sec", "x_px", "y_px")
+            ),
         ),
     )
     monkeypatch.setattr(
@@ -908,3 +940,588 @@ def test_bounce_render_failure_does_not_remove_existing_results(
         for call in calls
         if call[0] == "error"
     )
+
+
+def _write_complete_overlay_job(tmp_path):
+    video_bytes = b"selected job video"
+    job_id = hashlib.sha256(video_bytes).hexdigest()
+    job_dir = tmp_path / job_id
+    job_dir.mkdir()
+    (job_dir / "input.mp4").write_bytes(video_bytes)
+    calibration_bytes = _valid_saved_calibration()
+    (job_dir / "calibration-job.json").write_bytes(calibration_bytes)
+
+    ball_bytes = _BOUNCE_CSV.encode()
+    pose_bytes = (
+        b"frame_index,time_sec,side,court_x_ft,court_y_ft\n"
+        b"0,0.0,near,10,20\n"
+        b"4,0.1,near,11,21\n"
+    )
+    strokes_bytes = b"[]"
+    (job_dir / "ball_detections.csv").write_bytes(ball_bytes)
+    (job_dir / "pose_detections.csv").write_bytes(pose_bytes)
+    (job_dir / "strokes.json").write_bytes(strokes_bytes)
+    manifest = {
+        "inputs": {
+            "video_file": "input.mp4",
+            "video_sha256": job_id,
+            "calibration_file": "calibration-job.json",
+            "calibration_sha256": hashlib.sha256(calibration_bytes).hexdigest(),
+        },
+        "stages": {
+            "ball": {
+                "status": "completed",
+                "output": "ball_detections.csv",
+                "output_sha256": hashlib.sha256(ball_bytes).hexdigest(),
+            },
+            "pose": {
+                "status": "completed",
+                "output": "pose_detections.csv",
+                "output_sha256": hashlib.sha256(pose_bytes).hexdigest(),
+            },
+            "strokes": {
+                "status": "completed",
+                "output": "strokes.json",
+                "output_sha256": hashlib.sha256(strokes_bytes).hexdigest(),
+            },
+        },
+    }
+    return job_id, job_dir, manifest
+
+
+def test_completed_results_pass_prepared_data_to_overlay_bundle_once(
+    tmp_path,
+    monkeypatch,
+):
+    job_id, job_dir, manifest = _write_complete_overlay_job(tmp_path)
+    monkeypatch.setattr(pipeline_ui, "JOBS_ROOT", tmp_path)
+    _streamlit_spy(monkeypatch)
+    monkeypatch.setattr(pipeline_ui, "_render_pose_heatmap", lambda *_args: None)
+    monkeypatch.setattr(
+        pipeline_ui, "_render_bounce_results", lambda *_args, **_kw: None
+    )
+    loaded_data = []
+    read_csv = pipeline_ui.pd.read_csv
+
+    def track_read_csv(path, *args, **kwargs):
+        data = read_csv(path, *args, **kwargs)
+        loaded_data.append((path.getvalue(), data))
+        return data
+
+    monkeypatch.setattr(pipeline_ui.pd, "read_csv", track_read_csv)
+    candidates = pipeline_ui.pd.DataFrame(
+        columns=("frame_index", "time_sec", "x_px", "y_px")
+    )
+    cleaned_track = pipeline_ui.pd.DataFrame(
+        {
+            "frame_index": [0],
+            "x": [10.0],
+            "y": [12.0],
+            "status": ["detected"],
+        }
+    )
+    mapped_bounces = pipeline_ui.pd.DataFrame(
+        columns=(
+            "frame_index",
+            "x_px",
+            "y_px",
+            "call",
+            "court_x_ft",
+            "court_y_ft",
+            "on_court",
+        )
+    )
+    prepared_inputs = []
+    monkeypatch.setattr(
+        pipeline_ui,
+        "_prepare_bounce_data",
+        lambda data: (prepared_inputs.append(data) or cleaned_track, candidates),
+    )
+    monkeypatch.setattr(
+        pipeline_ui,
+        "bounces_to_court",
+        lambda *_args, **_kwargs: mapped_bounces,
+    )
+    bundles = []
+    write_bundle = pipeline_ui._write_overlay_bundle
+
+    def capture_bundle(*args):
+        bundles.append(args)
+        write_bundle(*args)
+
+    monkeypatch.setattr(pipeline_ui, "_write_overlay_bundle", capture_bundle)
+
+    def launch(job_id_arg, signature, task_dir, *, prepare_bundle):
+        prepare_bundle()
+        pipeline_ui._write_json_atomic(
+            task_dir / "progress.json",
+            {
+                "job_id": job_id_arg,
+                "signature": signature,
+                "status": "running",
+                "phase": "starting",
+                "worker_pid": os.getpid(),
+                "updated_at": pipeline_ui._utc_now(),
+            },
+        )
+
+    monkeypatch.setattr(pipeline_ui, "_launch_overlay_worker", launch)
+    monkeypatch.setattr(pipeline_ui, "_overlay_worker_is_alive", lambda *_args: True)
+
+    pipeline_ui._render_results(job_id, manifest)
+
+    assert [contents for contents, _data in loaded_data] == [
+        _BOUNCE_CSV.encode(),
+        (
+            b"frame_index,time_sec,side,court_x_ft,court_y_ft\n"
+            b"0,0.0,near,10,20\n"
+            b"4,0.1,near,11,21\n"
+        ),
+    ]
+    assert prepared_inputs == [loaded_data[0][1]]
+    assert len(bundles) == 1
+    assert bundles[0][5] is cleaned_track
+    assert bundles[0][6] is mapped_bounces
+    assert bundles[0][7] is loaded_data[1][1]
+    assert bundles[0][8] == []
+    assert (job_dir / ".overlay_tasks").is_dir()
+
+
+def test_overlay_failure_requires_an_explicit_retry(tmp_path, monkeypatch):
+    job_id, job_dir, manifest = _write_complete_overlay_job(tmp_path)
+    calls = _streamlit_spy(monkeypatch)
+    calibration_sha256 = manifest["inputs"]["calibration_sha256"]
+    signature, _components, _payload = pipeline_ui._pipeline_overlay_signature(
+        job_id,
+        manifest,
+        calibration_sha256,
+    )
+    task_dir = pipeline_ui._overlay_task_dir(job_dir, signature)
+    task_dir.mkdir(parents=True)
+    pipeline_ui._write_json_atomic(
+        task_dir / "progress.json",
+        {
+            "job_id": job_id,
+            "signature": signature,
+            "status": "failed",
+            "error": {"message": "encoder failed"},
+        },
+    )
+    cleaned_track = pipeline_ui.pd.DataFrame(
+        columns=("frame_index", "x", "y", "status")
+    )
+    bounces = pipeline_ui.pd.DataFrame(columns=("frame_index", "x_px", "y_px", "call"))
+    pose = pipeline_ui.pd.DataFrame()
+    launches = []
+    monkeypatch.setattr(
+        pipeline_ui,
+        "_launch_overlay_worker",
+        lambda *_args, **_kwargs: launches.append(True),
+    )
+
+    pipeline_ui._render_pipeline_overlay(
+        job_id,
+        job_dir,
+        manifest,
+        cleaned_track,
+        bounces,
+        pose,
+        [],
+        calibration_sha256,
+        ball_read_error=None,
+        pose_read_error=None,
+        strokes_read_error=None,
+    )
+    pipeline_ui._render_pipeline_overlay(
+        job_id,
+        job_dir,
+        manifest,
+        cleaned_track,
+        bounces,
+        pose,
+        [],
+        calibration_sha256,
+        ball_read_error=None,
+        pose_read_error=None,
+        strokes_read_error=None,
+    )
+    assert launches == []
+    assert [call[0] for call in calls].count("button") == 2
+
+    monkeypatch.setattr(
+        pipeline_ui.st,
+        "button",
+        lambda *_args, **_kwargs: True,
+    )
+    pipeline_ui._render_pipeline_overlay(
+        job_id,
+        job_dir,
+        manifest,
+        cleaned_track,
+        bounces,
+        pose,
+        [],
+        calibration_sha256,
+        ball_read_error=None,
+        pose_read_error=None,
+        strokes_read_error=None,
+    )
+    assert launches == [True]
+
+
+def test_overlay_worker_death_is_marked_failed_before_retry(tmp_path, monkeypatch):
+    job_id = "overlay-worker-death"
+    signature = hashlib.sha256(b"overlay signature").hexdigest()
+    task_dir = pipeline_ui._overlay_task_dir(tmp_path / job_id, signature)
+    task_dir.mkdir(parents=True)
+    old_time = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    (task_dir / "heartbeat.json").write_text(
+        json.dumps({"worker_pid": 1234, "updated_at": old_time}),
+        encoding="utf-8",
+    )
+    (task_dir / "progress.json").write_text(
+        json.dumps(
+            {
+                "job_id": job_id,
+                "signature": signature,
+                "status": "running",
+                "worker_pid": 1234,
+                "updated_at": old_time,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        pipeline_ui,
+        "_pid_state",
+        lambda *_args: pipeline_ui._ProcessState.DEAD,
+    )
+
+    progress = pipeline_ui._load_overlay_task(job_id, signature, task_dir)
+
+    assert progress["status"] == "failed"
+    assert progress["error"]["type"] == "WorkerInterrupted"
+
+
+def test_stale_overlay_worker_is_not_retried_while_still_alive(
+    tmp_path,
+    monkeypatch,
+):
+    job_id = "overlay-worker-stale"
+    signature = hashlib.sha256(b"stale overlay signature").hexdigest()
+    task_dir = pipeline_ui._overlay_task_dir(tmp_path / job_id, signature)
+    task_dir.mkdir(parents=True)
+    old_time = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    (task_dir / "heartbeat.json").write_text(
+        json.dumps({"worker_pid": 1234, "updated_at": old_time}),
+        encoding="utf-8",
+    )
+    (task_dir / "progress.json").write_text(
+        json.dumps(
+            {
+                "job_id": job_id,
+                "signature": signature,
+                "status": "running",
+                "worker_pid": 1234,
+                "updated_at": old_time,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        pipeline_ui,
+        "_pid_state",
+        lambda *_args: pipeline_ui._ProcessState.ALIVE,
+    )
+
+    progress = pipeline_ui._load_overlay_task(job_id, signature, task_dir)
+
+    assert progress["status"] == "stalled"
+    assert progress["worker_pid"] == 1234
+
+
+def test_malformed_worker_lock_is_removed_when_persisted_owner_is_dead(
+    tmp_path,
+    monkeypatch,
+):
+    job_id = "overlay-malformed-lock"
+    signature = hashlib.sha256(b"malformed lock signature").hexdigest()
+    task_dir = pipeline_ui._overlay_task_dir(tmp_path / job_id, signature)
+    task_dir.mkdir(parents=True)
+    worker_lock = task_dir / "worker.lock"
+    worker_lock.write_text('{"worker_pid":', encoding="utf-8")
+    (task_dir / "heartbeat.json").write_text(
+        json.dumps(
+            {
+                "worker_pid": 1234,
+                "worker_creation_time": 5678,
+                "updated_at": datetime.now(UTC).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (task_dir / "progress.json").write_text(
+        json.dumps(
+            {
+                "job_id": job_id,
+                "signature": signature,
+                "status": "running",
+                "worker_pid": 1234,
+                "worker_creation_time": 5678,
+                "updated_at": datetime.now(UTC).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        pipeline_ui,
+        "_pid_state",
+        lambda *_args: pipeline_ui._ProcessState.DEAD,
+    )
+
+    progress = pipeline_ui._load_overlay_task(job_id, signature, task_dir)
+
+    assert progress["status"] == "failed"
+    assert worker_lock.exists()
+
+    class FakeProcess:
+        pid = 9876
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(
+        pipeline_ui.subprocess,
+        "Popen",
+        lambda *_args, **_kwargs: FakeProcess(),
+    )
+    pipeline_ui._ACTIVE_OVERLAY_WORKERS.clear()
+    pipeline_ui._launch_overlay_worker(job_id, signature, task_dir)
+    assert not worker_lock.exists()
+    pipeline_ui._ACTIVE_OVERLAY_WORKERS.clear()
+
+
+def test_unverifiable_malformed_lock_owner_cannot_be_retried(
+    tmp_path,
+    monkeypatch,
+):
+    job_id = "overlay-unknown-lock-owner"
+    signature = hashlib.sha256(b"unknown lock owner").hexdigest()
+    task_dir = pipeline_ui._overlay_task_dir(tmp_path / job_id, signature)
+    task_dir.mkdir(parents=True)
+    worker_lock = task_dir / "worker.lock"
+    worker_lock.write_text("{", encoding="utf-8")
+    (task_dir / "heartbeat.json").write_text(
+        json.dumps(
+            {
+                "worker_pid": 4321,
+                "worker_creation_time": 987654,
+                "updated_at": datetime.now(UTC).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (task_dir / "progress.json").write_text(
+        json.dumps(
+            {
+                "job_id": job_id,
+                "signature": signature,
+                "status": "running",
+                "worker_pid": 4321,
+                "worker_creation_time": 987654,
+                "updated_at": datetime.now(UTC).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(pipeline_ui.os, "name", "nt")
+    monkeypatch.setattr(
+        pipeline_ui,
+        "_windows_process_creation_time",
+        lambda _process_id: (_ for _ in ()).throw(
+            PermissionError(5, "Access is denied.")
+        ),
+    )
+    pipeline_ui._ACTIVE_OVERLAY_WORKERS.clear()
+    monkeypatch.setattr(
+        pipeline_ui.subprocess,
+        "Popen",
+        lambda *_args, **_kwargs: pytest.fail("must not launch another worker"),
+    )
+
+    progress = pipeline_ui._load_overlay_task(job_id, signature, task_dir)
+    assert progress["status"] == "stalled"
+    assert progress["recovery_state"] == "unknown"
+    assert worker_lock.exists()
+
+    with pytest.raises(pipeline_ui.JobAlreadyRunningError):
+        pipeline_ui._launch_overlay_worker(job_id, signature, task_dir)
+
+
+def test_concurrent_overlay_launch_prepares_bundle_only_under_launch_lock(
+    tmp_path,
+    monkeypatch,
+):
+    job_id = "overlay-concurrent-launch"
+    signature = hashlib.sha256(b"concurrent overlay launch").hexdigest()
+    task_dir = pipeline_ui._overlay_task_dir(tmp_path / job_id, signature)
+    first_preparing = threading.Event()
+    finish_first_prepare = threading.Event()
+    second_prepared = []
+
+    class FakeProcess:
+        pid = 9876
+
+    def fake_prepare_first():
+        (task_dir / "bundle.json").write_text("first", encoding="utf-8")
+        first_preparing.set()
+        if not finish_first_prepare.wait(timeout=5):
+            raise AssertionError("Timed out waiting to finish the first preparation.")
+
+    monkeypatch.setattr(
+        pipeline_ui.subprocess,
+        "Popen",
+        lambda *_args, **_kwargs: FakeProcess(),
+    )
+    pipeline_ui._ACTIVE_OVERLAY_WORKERS.clear()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first_launch = executor.submit(
+            pipeline_ui._launch_overlay_worker,
+            job_id,
+            signature,
+            task_dir,
+            prepare_bundle=fake_prepare_first,
+        )
+        try:
+            assert first_preparing.wait(timeout=5)
+            with pytest.raises(pipeline_ui.JobAlreadyRunningError):
+                pipeline_ui._launch_overlay_worker(
+                    job_id,
+                    signature,
+                    task_dir,
+                    prepare_bundle=lambda: second_prepared.append(True),
+                )
+        finally:
+            finish_first_prepare.set()
+        first_launch.result(timeout=5)
+        pipeline_ui._ACTIVE_OVERLAY_WORKERS.clear()
+
+    assert second_prepared == []
+    assert (task_dir / "bundle.json").read_text(encoding="utf-8") == "first"
+
+
+def test_existing_overlay_worker_lock_prevents_bundle_preparation(
+    tmp_path,
+    monkeypatch,
+):
+    job_id = "overlay-existing-worker-lock"
+    signature = hashlib.sha256(b"existing overlay worker lock").hexdigest()
+    task_dir = pipeline_ui._overlay_task_dir(tmp_path / job_id, signature)
+    task_dir.mkdir(parents=True)
+    worker_lock = task_dir / "worker.lock"
+    worker_lock.write_text(
+        json.dumps({"worker_pid": os.getpid()}),
+        encoding="utf-8",
+    )
+    bundle_path = task_dir / "bundle.json"
+    bundle_path.write_text("existing bundle", encoding="utf-8")
+    prepared = []
+    monkeypatch.setattr(
+        pipeline_ui.subprocess,
+        "Popen",
+        lambda *_args, **_kwargs: pytest.fail("must not launch another worker"),
+    )
+    pipeline_ui._ACTIVE_OVERLAY_WORKERS.clear()
+
+    with pytest.raises(pipeline_ui.JobAlreadyRunningError):
+        pipeline_ui._launch_overlay_worker(
+            job_id,
+            signature,
+            task_dir,
+            prepare_bundle=lambda: prepared.append(True),
+        )
+
+    assert prepared == []
+    assert worker_lock.exists()
+    assert bundle_path.read_text(encoding="utf-8") == "existing bundle"
+
+
+def test_overlay_signature_changes_with_artifacts_and_settings(
+    tmp_path,
+    monkeypatch,
+):
+    job_id, _job_dir, manifest = _write_complete_overlay_job(tmp_path)
+    calibration_sha256 = manifest["inputs"]["calibration_sha256"]
+    initial_signature, _components, _payload = pipeline_ui._pipeline_overlay_signature(
+        job_id,
+        manifest,
+        calibration_sha256,
+    )
+
+    changed_manifest = json.loads(json.dumps(manifest))
+    changed_manifest["stages"]["pose"]["output_sha256"] = "changed-pose-hash"
+    artifact_signature, _components, _payload = pipeline_ui._pipeline_overlay_signature(
+        job_id,
+        changed_manifest,
+        calibration_sha256,
+    )
+    changed_settings = dict(pipeline_ui._OVERLAY_RENDER_SETTINGS)
+    changed_settings["max_height"] += 1
+    monkeypatch.setattr(pipeline_ui, "_OVERLAY_RENDER_SETTINGS", changed_settings)
+    settings_signature, _components, _payload = pipeline_ui._pipeline_overlay_signature(
+        job_id,
+        manifest,
+        calibration_sha256,
+    )
+
+    assert artifact_signature != initial_signature
+    assert settings_signature != initial_signature
+
+
+def test_overlay_ui_displays_signature_matched_completed_video(
+    tmp_path,
+    monkeypatch,
+):
+    job_id, job_dir, manifest = _write_complete_overlay_job(tmp_path)
+    calls = _streamlit_spy(monkeypatch)
+    calibration_sha256 = manifest["inputs"]["calibration_sha256"]
+    signature, _components, _payload = pipeline_ui._pipeline_overlay_signature(
+        job_id,
+        manifest,
+        calibration_sha256,
+    )
+    output_path = job_dir / f"annotated-overlay-{signature}.mp4"
+    output_path.write_bytes(b"rendered video")
+    task_dir = pipeline_ui._overlay_task_dir(job_dir, signature)
+    task_dir.mkdir(parents=True)
+    pipeline_ui._write_json_atomic(
+        task_dir / "progress.json",
+        {
+            "job_id": job_id,
+            "signature": signature,
+            "status": "completed",
+            "output_size": output_path.stat().st_size,
+            "output_mtime_ns": output_path.stat().st_mtime_ns,
+            "output_sha256": pipeline_ui._hash_file(output_path),
+        },
+    )
+    monkeypatch.setattr(pipeline_ui, "JOBS_ROOT", tmp_path)
+
+    pipeline_ui._render_pipeline_overlay(
+        job_id,
+        job_dir,
+        manifest,
+        pipeline_ui.pd.DataFrame(),
+        pipeline_ui.pd.DataFrame(),
+        pipeline_ui.pd.DataFrame(),
+        [],
+        calibration_sha256,
+        ball_read_error=None,
+        pose_read_error=None,
+        strokes_read_error=None,
+    )
+
+    assert [call[0] for call in calls if call[0] == "video"]
+    download = next(call for call in calls if call[0] == "download")
+    assert download[1][0] == "Download annotated video"
+    assert download[2]["data"]() == b"rendered video"

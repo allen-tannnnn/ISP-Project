@@ -7,8 +7,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 import cv2
 import numpy as np
@@ -91,9 +91,7 @@ def validate_strokes(
             if key == "peak_frame" and key not in event:
                 continue
             if type(event[key]) is not int:
-                raise ValueError(
-                    f"Stroke item {index} key '{key}' must be an integer."
-                )
+                raise ValueError(f"Stroke item {index} key '{key}' must be an integer.")
         if event["end_frame"] < event["start_frame"]:
             raise ValueError(
                 f"Stroke item {index} key 'end_frame' must be greater than "
@@ -109,9 +107,7 @@ def validate_strokes(
         except OverflowError:
             finite_confidence = False
         if not finite_confidence:
-            raise ValueError(
-                f"Stroke item {index} key 'conf' must be a finite number."
-            )
+            raise ValueError(f"Stroke item {index} key 'conf' must be a finite number.")
     return strokes
 
 
@@ -227,11 +223,7 @@ def _interpolate_pose_keypoint(
     time_s: float,
 ) -> tuple[float, float, float] | None:
     times, xs, ys, confidences = track
-    if (
-        not len(times)
-        or time_s < times[0]
-        or time_s > times[-1]
-    ):
+    if not len(times) or time_s < times[0] or time_s > times[-1]:
         return None
 
     right = int(np.searchsorted(times, time_s, side="left"))
@@ -346,8 +338,7 @@ def _ball_track(
     )
     statuses = ball_df["status"].fillna("missing").astype(str).str.lower()
     valid_status = (
-        (statuses != "missing")
-        & ~statuses.str.startswith("rejected")
+        (statuses != "missing") & ~statuses.str.startswith("rejected")
     ).to_numpy()
     return _make_track(frames, xs, ys, valid_status)
 
@@ -426,12 +417,27 @@ def render_overlay(
     progress_callback: Callable[[int, int], None] | None = None,
     pose_df: pd.DataFrame | None = None,
     strokes: list[dict[str, object]] | None = None,
+    phase_callback: Callable[[str, int, int], None] | None = None,
+    max_duration_s: float | None = 60.0,
+    ffmpeg_timeout_s: float | None = 120.0,
 ) -> dict[str, object]:
     """Render ball, player, bounce, pose, and optional stroke annotations."""
     stroke_events = validate_strokes(strokes)
     start_s = _number("start_s", start_s)
     trail_s = _number("trail_s", trail_s)
     bounce_hold_s = _number("bounce_hold_s", bounce_hold_s)
+    if max_duration_s is not None:
+        max_duration_s = _number(
+            "max_duration_s",
+            max_duration_s,
+            allow_zero=False,
+        )
+    if ffmpeg_timeout_s is not None:
+        ffmpeg_timeout_s = _number(
+            "ffmpeg_timeout_s",
+            ffmpeg_timeout_s,
+            allow_zero=False,
+        )
     if (
         isinstance(max_height, bool)
         or not isinstance(max_height, (int, np.integer))
@@ -477,21 +483,23 @@ def render_overlay(
                 f"Invalid time range: expected 0 <= start < end <= "
                 f"{duration_s:.3f} seconds."
             )
-        if end_s - start_s > 60.0:
-            raise ValueError("The requested overlay range cannot exceed 60 seconds.")
+        if max_duration_s is not None and end_s - start_s > max_duration_s:
+            raise ValueError(
+                f"The requested overlay range cannot exceed {max_duration_s:g} seconds."
+            )
 
         start_frame = int(math.ceil(start_s * fps - 1e-9))
         end_frame = min(frame_count, int(math.ceil(end_s * fps - 1e-9)))
         total_frames = end_frame - start_frame
         if total_frames <= 0:
             raise ValueError("The selected time range contains no video frames.")
+        if phase_callback is not None:
+            phase_callback("rendering", 0, total_frames)
 
         ball_track = _ball_track(ball_df) if ball_df is not None else None
         player_tracks = _player_tracks(players_df) if players_df is not None else None
         pose_tracks = (
-            _pose_tracks(pose_df)
-            if pose_df is not None and not pose_df.empty
-            else None
+            _pose_tracks(pose_df) if pose_df is not None and not pose_df.empty else None
         )
         bounce_events = _bounce_events(bounces_df) if bounces_df is not None else []
 
@@ -531,9 +539,7 @@ def render_overlay(
                 if frame_index != start_frame:
                     ok, frame = capture.read()
                     if not ok or frame is None:
-                        raise RuntimeError(
-                            f"Could not read video frame {frame_index}."
-                        )
+                        raise RuntimeError(f"Could not read video frame {frame_index}.")
 
                 if scale < 1.0:
                     frame = cv2.resize(
@@ -552,11 +558,7 @@ def render_overlay(
                         if trail_s > 0:
                             first_trail_frame = max(
                                 0,
-                                int(
-                                    math.ceil(
-                                        frame_index - trail_s * fps - 1e-9
-                                    )
-                                ),
+                                int(math.ceil(frame_index - trail_s * fps - 1e-9)),
                             )
                             for trail_frame in range(
                                 first_trail_frame,
@@ -601,9 +603,7 @@ def render_overlay(
                         )
                         if position is None:
                             continue
-                        center = tuple(
-                            int(round(value * scale)) for value in position
-                        )
+                        center = tuple(int(round(value * scale)) for value in position)
                         cv2.circle(
                             frame,
                             center,
@@ -698,6 +698,8 @@ def render_overlay(
                 frames_written += 1
                 if progress_callback is not None:
                     progress_callback(frames_written, total_frames)
+                if phase_callback is not None:
+                    phase_callback("rendering", frames_written, total_frames)
         finally:
             writer.release()
             writer = None
@@ -713,6 +715,8 @@ def render_overlay(
         ffmpeg = shutil.which("ffmpeg")
         final_temp_path = raw_path
         if ffmpeg is not None:
+            if phase_callback is not None:
+                phase_callback("encoding", 0, total_frames)
             encoded_fd, encoded_name = tempfile.mkstemp(
                 prefix=f".{output_path.stem}_h264_",
                 suffix=".mp4",
@@ -743,10 +747,12 @@ def render_overlay(
                     check=False,
                     capture_output=True,
                     text=True,
-                    timeout=120,
+                    timeout=ffmpeg_timeout_s,
                 )
             except subprocess.TimeoutExpired as error:
-                raise RuntimeError("ffmpeg timed out while encoding the overlay.") from error
+                raise RuntimeError(
+                    "ffmpeg timed out while encoding the overlay."
+                ) from error
             if (
                 completed.returncode != 0
                 or not encoded_path.is_file()
@@ -765,6 +771,8 @@ def render_overlay(
             )
 
         os.replace(final_temp_path, output_path)
+        if phase_callback is not None:
+            phase_callback("complete", total_frames, total_frames)
         return {
             "out_path": str(output_path),
             "frames_written": frames_written,

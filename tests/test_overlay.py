@@ -1,3 +1,6 @@
+from pathlib import Path
+from types import SimpleNamespace
+
 import cv2
 import numpy as np
 import pandas as pd
@@ -113,9 +116,7 @@ def test_stroke_labels_use_original_frame_ranges_and_scale(
     original_rectangle = cv2.rectangle
 
     def record_text(frame, text, origin, font, font_scale, color, thickness, line):
-        labels.append(
-            (text, int(frame[-1, -1, 0]), font_scale, thickness, origin)
-        )
+        labels.append((text, int(frame[-1, -1, 0]), font_scale, thickness, origin))
         return original_put_text(
             frame, text, origin, font, font_scale, color, thickness, line
         )
@@ -142,9 +143,9 @@ def test_stroke_labels_use_original_frame_ranges_and_scale(
             source_gray_by_frame,
             key=lambda gray: abs(label[1] - gray),
         )
-        labels_by_source_frame.setdefault(source_gray_by_frame[source_frame], []).append(
-            label
-        )
+        labels_by_source_frame.setdefault(
+            source_gray_by_frame[source_frame], []
+        ).append(label)
     assert [item[0] for item in labels_by_source_frame[2]] == ["serve 0.80"]
     assert [item[0] for item in labels_by_source_frame[3]] == [
         "serve 0.80",
@@ -159,8 +160,7 @@ def test_stroke_labels_use_original_frame_ranges_and_scale(
     assert all(0 < item[2] < 0.3 for item in labels)
     assert all(item[3] == 1 for item in labels)
     assert all(
-        0 <= start[0] <= end[0] < width
-        and 0 <= start[1] <= end[1] < height
+        0 <= start[0] <= end[0] < width and 0 <= start[1] <= end[1] < height
         for start, end, (height, width) in rectangles
     )
     assert events == original_events
@@ -206,7 +206,9 @@ def test_none_and_empty_strokes_produce_identical_video_bytes(
         ),
     ],
 )
-def test_overlay_rejects_invalid_stroke_events(synthetic_video, tmp_path, event, message):
+def test_overlay_rejects_invalid_stroke_events(
+    synthetic_video, tmp_path, event, message
+):
     with pytest.raises(ValueError, match=message):
         render_overlay(
             synthetic_video,
@@ -353,6 +355,68 @@ def test_overlay_rejects_invalid_time_range(synthetic_video, tmp_path):
         )
 
 
+def test_pipeline_duration_opt_in_renders_clips_over_sixty_seconds(
+    tmp_path,
+    monkeypatch,
+):
+    video_path = tmp_path / "long.mp4"
+    writer = cv2.VideoWriter(
+        str(video_path),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        1.0,
+        (16, 16),
+    )
+    if not writer.isOpened():
+        pytest.fail("OpenCV could not create the long synthetic MP4 video.")
+    try:
+        for _ in range(61):
+            writer.write(np.zeros((16, 16, 3), dtype=np.uint8))
+    finally:
+        writer.release()
+    monkeypatch.setattr("courtvision.overlay.shutil.which", lambda _name: None)
+
+    with pytest.raises(ValueError, match="cannot exceed 60 seconds"):
+        render_overlay(video_path, tmp_path / "limited.mp4")
+
+    result = render_overlay(
+        video_path,
+        tmp_path / "full.mp4",
+        max_duration_s=None,
+        ffmpeg_timeout_s=None,
+    )
+
+    assert result["frames_written"] == 61
+
+
+def test_overlay_reports_encoding_phase_and_uses_configured_timeout(
+    synthetic_video,
+    tmp_path,
+    monkeypatch,
+):
+    phases = []
+    timeouts = []
+    monkeypatch.setattr("courtvision.overlay.shutil.which", lambda _name: "ffmpeg")
+
+    def fake_ffmpeg(command, **kwargs):
+        Path(command[-1]).write_bytes(b"encoded")
+        timeouts.append(kwargs["timeout"])
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr("courtvision.overlay.subprocess.run", fake_ffmpeg)
+    render_overlay(
+        synthetic_video,
+        tmp_path / "phases.mp4",
+        phase_callback=lambda phase, done, total: phases.append((phase, done, total)),
+        ffmpeg_timeout_s=17,
+    )
+    render_overlay(synthetic_video, tmp_path / "default_timeout.mp4")
+
+    assert phases[0] == ("rendering", 0, 10)
+    assert any(phase == "encoding" for phase, _, _ in phases)
+    assert phases[-1] == ("complete", 10, 10)
+    assert timeouts == [17, 120]
+
+
 def test_pose_interpolation_draws_at_expected_pixel_and_interpolates_confidence(
     synthetic_video,
     tmp_path,
@@ -467,9 +531,7 @@ def test_pose_coordinates_use_frame_downscale_factor(
         return original_circle(frame, center, radius, color, *args, **kwargs)
 
     monkeypatch.setattr("courtvision.overlay.cv2.circle", record_circle)
-    pose_df = _pose_df(
-        [(0.0, "far", {"nose": (40.0, 20.0, 0.9)})]
-    )
+    pose_df = _pose_df([(0.0, "far", {"nose": (40.0, 20.0, 0.9)})])
 
     render_overlay(
         synthetic_video,
@@ -508,4 +570,3 @@ def test_pose_csv_validation_names_missing_columns():
 
     with pytest.raises(ValueError, match="left_ankle_x"):
         validate_pose_df(pd.DataFrame([{"frame_index": 0}]))
-

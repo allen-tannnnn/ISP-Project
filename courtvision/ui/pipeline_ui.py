@@ -1,6 +1,7 @@
 """Streamlit controls for starting and monitoring resumable pipeline jobs."""
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -8,7 +9,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime
+from enum import Enum
 from pathlib import Path
 
 import numpy as np
@@ -30,20 +34,39 @@ from courtvision.calibration import (
 )
 from courtvision.pipeline import JobAlreadyRunningError
 from courtvision.ui.bounce_ui import (
-    _detect_bounce_candidates,
+    _prepare_bounce_data,
     _render_bounce_results,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 JOBS_ROOT = PROJECT_ROOT / "data" / "jobs"
 WORKER_PATH = PROJECT_ROOT / "scripts" / "run_pipeline.py"
+OVERLAY_WORKER_PATH = PROJECT_ROOT / "scripts" / "run_pipeline_overlay.py"
 _PROGRESS_NAME = "progress.json"
 _LOG_NAME = "worker.log"
 _HEARTBEAT_NAME = "worker.heartbeat"
+_OVERLAY_TASKS_DIR = ".overlay_tasks"
+_OVERLAY_LAUNCH_STALE_SECONDS = 60
+_OVERLAY_RENDER_SETTINGS = {
+    "max_height": 720,
+    "trail_s": 0.3,
+    "bounce_hold_s": 1.0,
+    "max_duration_s": None,
+    "ffmpeg_timeout_s": None,
+}
+_OVERLAY_TASK_VERSION = 1
 _HEARTBEAT_STALE_SECONDS = 30 * 60
 _PIPELINE_BOUNCE_CACHE_KEY = "pipeline_bounce_map_cache"
 _ACTIVE_WORKERS: dict[str, subprocess.Popen] = {}
 _ACTIVE_WORKERS_LOCK = threading.Lock()
+_ACTIVE_OVERLAY_WORKERS: dict[tuple[str, str], subprocess.Popen] = {}
+_ACTIVE_OVERLAY_WORKERS_LOCK = threading.Lock()
+
+
+class _ProcessState(Enum):
+    ALIVE = "alive"
+    DEAD = "dead"
+    UNKNOWN = "unknown"
 
 
 def _utc_now() -> str:
@@ -156,7 +179,9 @@ def _windows_process_creation_time(process_id: int) -> int | None:
     )
     if not handle:
         error_code = ctypes.get_last_error()
-        if error_code in (5, 87):
+        if error_code == 5:
+            raise PermissionError(error_code, ctypes.FormatError(error_code))
+        if error_code == 87:
             return None
         raise OSError(error_code, ctypes.FormatError(error_code))
     try:
@@ -172,8 +197,8 @@ def _windows_process_creation_time(process_id: int) -> int | None:
             ctypes.byref(user_time),
         ):
             error_code = ctypes.get_last_error()
-            if error_code == 87:
-                return None
+            if error_code == 5:
+                raise PermissionError(error_code, ctypes.FormatError(error_code))
             raise OSError(error_code, ctypes.FormatError(error_code))
         exit_code = wintypes.DWORD()
         if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
@@ -186,24 +211,40 @@ def _windows_process_creation_time(process_id: int) -> int | None:
         kernel32.CloseHandle(handle)
 
 
-def _pid_is_alive(
+def _pid_state(
     process_id: object,
     creation_time: object = None,
-) -> bool:
+) -> _ProcessState:
     if type(process_id) is not int or process_id <= 0:
-        return False
+        return _ProcessState.UNKNOWN
     if os.name == "nt":
+        try:
+            actual_creation_time = _windows_process_creation_time(process_id)
+        except OSError:
+            return _ProcessState.UNKNOWN
+        if actual_creation_time is None:
+            return _ProcessState.DEAD
         if type(creation_time) is not int or creation_time <= 0:
-            return False
-        return _windows_process_creation_time(process_id) == creation_time
+            return _ProcessState.UNKNOWN
+        return (
+            _ProcessState.ALIVE
+            if actual_creation_time == creation_time
+            else _ProcessState.DEAD
+        )
 
     try:
         os.kill(process_id, 0)
     except PermissionError:
-        return True
+        return _ProcessState.ALIVE
+    except ProcessLookupError:
+        return _ProcessState.DEAD
     except OSError:
-        return False
-    return True
+        return _ProcessState.UNKNOWN
+    return _ProcessState.ALIVE
+
+
+def _pid_is_alive(process_id: object, creation_time: object = None) -> bool:
+    return _pid_state(process_id, creation_time) is not _ProcessState.DEAD
 
 
 def _heartbeat_is_stale(job_dir: Path, progress: dict[str, object]) -> bool:
@@ -802,14 +843,14 @@ def _render_pipeline_bounce_map(
     manifest: dict[str, object],
     ball_data: pd.DataFrame | None,
     ball_read_error: Exception | None,
-) -> None:
+) -> tuple[pd.DataFrame, pd.DataFrame, str] | None:
     st.subheader("Bounce map")
     if ball_read_error is not None:
         st.error(f"Could not read ball detections for bounce map: {ball_read_error}")
-        return
+        return None
     if ball_data is None:
         st.error("Could not generate bounce map: ball detections are unavailable.")
-        return
+        return None
 
     stages = manifest.get("stages")
     ball_stage = stages.get("ball") if isinstance(stages, dict) else None
@@ -818,13 +859,13 @@ def _render_pipeline_bounce_map(
     )
     if not isinstance(ball_sha256, str) or not ball_sha256:
         st.error("Could not generate bounce map: ball output SHA-256 is missing.")
-        return
+        return None
 
     try:
         homography, calibration_sha256 = _load_job_homography(job_dir, manifest)
     except (OSError, TypeError, ValueError) as error:
         st.error(f"Could not load calibration for bounce map: {error}")
-        return
+        return None
 
     court_type = "singles"
     band_ft = 1.0
@@ -840,11 +881,13 @@ def _render_pipeline_bounce_map(
         isinstance(cache, dict)
         and cache.get("signature") == cache_signature
         and isinstance(cache.get("bounces"), pd.DataFrame)
+        and isinstance(cache.get("ball_track"), pd.DataFrame)
     ):
         bounces = cache["bounces"]
+        ball_track = cache["ball_track"]
     else:
         try:
-            candidates = _detect_bounce_candidates(ball_data)
+            ball_track, candidates = _prepare_bounce_data(ball_data)
             bounces = bounces_to_court(
                 candidates,
                 homography,
@@ -853,9 +896,10 @@ def _render_pipeline_bounce_map(
             )
         except (KeyError, TypeError, ValueError) as error:
             st.error(f"Could not generate bounce map: {error}")
-            return
+            return None
         st.session_state[_PIPELINE_BOUNCE_CACHE_KEY] = {
             "signature": cache_signature,
+            "ball_track": ball_track,
             "bounces": bounces,
         }
 
@@ -866,6 +910,736 @@ def _render_pipeline_bounce_map(
         )
     except (KeyError, TypeError, ValueError) as error:
         st.error(f"Could not render bounce map: {error}")
+    return ball_track, bounces, calibration_sha256
+
+
+def _pipeline_overlay_signature(
+    job_id: str,
+    manifest: dict[str, object],
+    calibration_sha256: str,
+) -> tuple[str, dict[str, str], dict[str, object]]:
+    inputs = manifest.get("inputs")
+    stages = manifest.get("stages")
+    if not isinstance(inputs, dict) or not isinstance(stages, dict):
+        raise TypeError("Pipeline manifest inputs and stages must be objects.")
+
+    components = {
+        "video_sha256": inputs.get("video_sha256"),
+        "calibration_sha256": calibration_sha256,
+    }
+    for stage_name in ("ball", "pose", "strokes"):
+        stage = stages.get(stage_name)
+        if not isinstance(stage, dict) or stage.get("status") != "completed":
+            raise ValueError(f"The {stage_name} pipeline stage is not completed.")
+        components[f"{stage_name}_sha256"] = stage.get("output_sha256")
+    if components["video_sha256"] != job_id or any(
+        not isinstance(value, str) or not value for value in components.values()
+    ):
+        raise ValueError("Pipeline manifest is missing a valid input or output hash.")
+
+    signature_data: dict[str, object] = {
+        "task_version": _OVERLAY_TASK_VERSION,
+        "job_id": job_id,
+        "components": components,
+        "mapping": {"court_type": "singles", "band_ft": 1.0},
+        "rendering": _OVERLAY_RENDER_SETTINGS,
+    }
+    encoded = json.dumps(
+        signature_data,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest(), components, signature_data
+
+
+def _write_overlay_bundle(
+    task_dir: Path,
+    job_id: str,
+    signature: str,
+    components: dict[str, str],
+    signature_payload: dict[str, object],
+    ball_track: pd.DataFrame,
+    bounces: pd.DataFrame,
+    pose: pd.DataFrame,
+    strokes: list[dict[str, object]],
+) -> None:
+    task_dir.mkdir(parents=True, exist_ok=True)
+    bundle_path = task_dir / "bundle.json"
+    if bundle_path.is_file():
+        try:
+            bundle = _read_json(bundle_path)
+        except (OSError, TypeError, ValueError):
+            bundle = None
+        bundle_hashes = bundle.get("file_sha256") if bundle is not None else None
+        bundle_valid = isinstance(bundle_hashes, dict) and all(
+            (task_dir / filename).is_file()
+            and bundle_hashes.get(key) == _hash_file(task_dir / filename)
+            for key, filename in (
+                ("ball_track", "ball-track.csv"),
+                ("bounces", "bounces.csv"),
+                ("pose", "pose.csv"),
+                ("strokes", "strokes.json"),
+            )
+        )
+        if (
+            bundle is not None
+            and bundle.get("signature") == signature
+            and bundle.get("job_id") == job_id
+            and bundle.get("components") == components
+            and bundle.get("signature_payload") == signature_payload
+            and bundle_valid
+        ):
+            return
+
+    frames = {
+        "ball_track": ball_track,
+        "bounces": bounces,
+        "pose": pose,
+    }
+    file_hashes = {}
+    for key, data in frames.items():
+        path = task_dir / f"{key.replace('_', '-')}.csv"
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="",
+                dir=task_dir,
+                prefix=".overlay-input-",
+                suffix=".tmp",
+                delete=False,
+            ) as output_file:
+                temporary_path = Path(output_file.name)
+                data.to_csv(output_file, index=False)
+                output_file.flush()
+                os.fsync(output_file.fileno())
+            os.replace(temporary_path, path)
+        finally:
+            if temporary_path is not None and temporary_path.exists():
+                temporary_path.unlink()
+        file_hashes[key] = _hash_file(path)
+
+    strokes_path = task_dir / "strokes.json"
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=task_dir,
+            prefix=".overlay-input-",
+            suffix=".tmp",
+            delete=False,
+        ) as output_file:
+            temporary_path = Path(output_file.name)
+            json.dump(strokes, output_file)
+            output_file.write("\n")
+            output_file.flush()
+            os.fsync(output_file.fileno())
+        os.replace(temporary_path, strokes_path)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+    file_hashes["strokes"] = _hash_file(strokes_path)
+
+    _write_json_atomic(
+        bundle_path,
+        {
+            "job_id": job_id,
+            "signature": signature,
+            "components": components,
+            "signature_payload": signature_payload,
+            "file_sha256": file_hashes,
+        },
+    )
+
+
+def _overlay_task_dir(job_dir: Path, signature: str) -> Path:
+    return job_dir / _OVERLAY_TASKS_DIR / signature[:32]
+
+
+def _overlay_worker_state(
+    job_id: str,
+    signature: str,
+    task_dir: Path,
+    progress: dict[str, object],
+) -> _ProcessState:
+    with _ACTIVE_OVERLAY_WORKERS_LOCK:
+        process = _ACTIVE_OVERLAY_WORKERS.get((job_id, signature))
+    if process is not None:
+        return _ProcessState.ALIVE if process.poll() is None else _ProcessState.DEAD
+
+    worker_pid = progress.get("worker_pid")
+    creation_time = progress.get("worker_creation_time")
+    if os.name == "nt" and type(creation_time) is not int:
+        try:
+            heartbeat = _read_json(task_dir / "heartbeat.json")
+        except (OSError, TypeError, ValueError):
+            heartbeat = None
+        if heartbeat is not None and heartbeat.get("worker_pid") == worker_pid:
+            creation_time = heartbeat.get("worker_creation_time")
+    return _pid_state(worker_pid, creation_time)
+
+
+def _overlay_worker_is_alive(
+    job_id: str,
+    signature: str,
+    task_dir: Path,
+    progress: dict[str, object],
+) -> bool:
+    return (
+        _overlay_worker_state(job_id, signature, task_dir, progress)
+        is not _ProcessState.DEAD
+    )
+
+
+def _overlay_worker_is_stale(task_dir: Path, progress: dict[str, object]) -> bool:
+    try:
+        heartbeat = _read_json(task_dir / "heartbeat.json")
+    except (OSError, TypeError, ValueError):
+        heartbeat = None
+    timestamp = (
+        heartbeat.get("updated_at")
+        if heartbeat is not None
+        and heartbeat.get("worker_pid") == progress.get("worker_pid")
+        else progress.get("updated_at")
+    )
+    if not isinstance(timestamp, str):
+        return False
+    try:
+        updated_at = datetime.fromisoformat(timestamp)
+    except ValueError:
+        return False
+    if updated_at.tzinfo is None:
+        updated_at = updated_at.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - updated_at).total_seconds() > _HEARTBEAT_STALE_SECONDS
+
+
+def _overlay_launch_state(task_dir: Path) -> _ProcessState:
+    launch_lock = task_dir / "launch.lock"
+    if not launch_lock.is_file():
+        return _ProcessState.DEAD
+    try:
+        owner = _read_json(launch_lock)
+    except (OSError, TypeError, ValueError):
+        if time.time() - launch_lock.stat().st_mtime < _OVERLAY_LAUNCH_STALE_SECONDS:
+            return _ProcessState.ALIVE
+        return _ProcessState.UNKNOWN
+    worker_pid = owner.get("worker_pid")
+    if worker_pid == os.getpid():
+        return _ProcessState.ALIVE
+    return _pid_state(worker_pid, owner.get("worker_creation_time"))
+
+
+def _overlay_worker_lock_state(
+    task_dir: Path,
+    progress: dict[str, object],
+) -> _ProcessState:
+    worker_lock = task_dir / "worker.lock"
+    if not worker_lock.is_file():
+        return _ProcessState.DEAD
+    try:
+        lock_owner = _read_json(worker_lock)
+    except (OSError, TypeError, ValueError):
+        lock_owner = None
+    if lock_owner is not None:
+        return _pid_state(
+            lock_owner.get("worker_pid"),
+            lock_owner.get("worker_creation_time"),
+        )
+
+    identities: list[tuple[int, object]] = []
+    for data in (progress,):
+        worker_pid = data.get("worker_pid")
+        if type(worker_pid) is int and worker_pid > 0:
+            identity = (worker_pid, data.get("worker_creation_time"))
+            if identity not in identities:
+                identities.append(identity)
+    try:
+        heartbeat = _read_json(task_dir / "heartbeat.json")
+    except (OSError, TypeError, ValueError):
+        heartbeat = None
+    if heartbeat is not None:
+        worker_pid = heartbeat.get("worker_pid")
+        if type(worker_pid) is int and worker_pid > 0:
+            identity = (worker_pid, heartbeat.get("worker_creation_time"))
+            if identity not in identities:
+                identities.append(identity)
+    if not identities:
+        return _ProcessState.UNKNOWN
+
+    states = {
+        _pid_state(worker_pid, creation_time)
+        for worker_pid, creation_time in identities
+    }
+    if _ProcessState.ALIVE in states:
+        return _ProcessState.ALIVE
+    if _ProcessState.UNKNOWN in states:
+        return _ProcessState.UNKNOWN
+    return _ProcessState.DEAD
+
+
+def _recover_stale_overlay_worker_lock(
+    task_dir: Path,
+    progress: dict[str, object],
+) -> _ProcessState:
+    worker_lock = task_dir / "worker.lock"
+    state = _overlay_worker_lock_state(task_dir, progress)
+    if state is _ProcessState.DEAD and worker_lock.is_file():
+        worker_lock.unlink()
+    return state
+
+
+def _load_overlay_task(
+    job_id: str,
+    signature: str,
+    task_dir: Path,
+) -> dict[str, object] | None:
+    progress_path = task_dir / "progress.json"
+    try:
+        progress = _read_json(progress_path)
+    except (OSError, TypeError, ValueError):
+        return None
+    if progress is None or progress.get("signature") != signature:
+        return None
+    status = progress.get("status")
+    if status == "starting":
+        launch_state = _overlay_launch_state(task_dir)
+        if launch_state is _ProcessState.ALIVE:
+            return progress
+        if launch_state is _ProcessState.UNKNOWN:
+            progress.update(
+                status="stalled",
+                message=(
+                    "The launcher may still be active, but its process identity "
+                    "cannot be verified. Retry is disabled."
+                ),
+                recovery_state=_ProcessState.UNKNOWN.value,
+            )
+            _write_json_atomic(progress_path, progress)
+            return progress
+        updated_at = progress.get("updated_at")
+        try:
+            started = datetime.fromisoformat(updated_at)
+        except (TypeError, ValueError):
+            started = None
+        if started is None:
+            is_stale = True
+        else:
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=UTC)
+            is_stale = (
+                datetime.now(UTC) - started
+            ).total_seconds() > _OVERLAY_LAUNCH_STALE_SECONDS
+        if not is_stale:
+            return progress
+        progress.update(
+            status="failed",
+            phase="failed",
+            message="Overlay worker did not start.",
+            error={
+                "type": "WorkerStartInterrupted",
+                "message": "Retry the overlay render to start a new worker.",
+            },
+            updated_at=_utc_now(),
+        )
+        _write_json_atomic(progress_path, progress)
+        return progress
+    if status not in ("running", "stalled"):
+        return progress
+
+    if (
+        type(progress.get("worker_pid")) is not int
+        and _overlay_launch_state(task_dir) is _ProcessState.ALIVE
+    ):
+        progress["status"] = "starting"
+        return progress
+    worker_state = _overlay_worker_state(job_id, signature, task_dir, progress)
+    if worker_state is _ProcessState.DEAD:
+        lock_state = _overlay_worker_lock_state(task_dir, progress)
+        if lock_state is not _ProcessState.DEAD:
+            progress.update(
+                status="stalled",
+                message=(
+                    "The worker lock is present, but its owner is alive or "
+                    "cannot be verified. Retry is disabled."
+                ),
+                recovery_state=lock_state.value,
+            )
+            _write_json_atomic(progress_path, progress)
+            return progress
+        progress.update(
+            status="failed",
+            phase="failed",
+            message="Overlay worker exited before reporting completion.",
+            error={
+                "type": "WorkerInterrupted",
+                "message": "Retry the overlay render to start a new worker.",
+            },
+            updated_at=_utc_now(),
+        )
+        _write_json_atomic(progress_path, progress)
+    elif worker_state is _ProcessState.UNKNOWN:
+        progress.update(
+            status="stalled",
+            message=(
+                "The worker may still be running, but its process identity "
+                "cannot be verified. Retry is disabled."
+            ),
+            recovery_state=_ProcessState.UNKNOWN.value,
+        )
+        _write_json_atomic(progress_path, progress)
+    elif _overlay_worker_is_stale(task_dir, progress):
+        progress.update(
+            status="stalled",
+            message="Overlay worker is alive but has not reported progress recently.",
+        )
+        _write_json_atomic(progress_path, progress)
+    elif progress.get("status") == "stalled":
+        progress.update(
+            status="running",
+            message="Overlay worker is reporting progress again.",
+        )
+        _write_json_atomic(progress_path, progress)
+    return progress
+
+
+def _launch_overlay_worker(
+    job_id: str,
+    signature: str,
+    task_dir: Path,
+    *,
+    prepare_bundle: Callable[[], None] | None = None,
+) -> None:
+    task_dir.mkdir(parents=True, exist_ok=True)
+    launch_lock = task_dir / "launch.lock"
+    try:
+        descriptor = os.open(launch_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError as error:
+        try:
+            owner = _read_json(launch_lock)
+        except (OSError, TypeError, ValueError):
+            owner = None
+        lock_is_live = owner is not None and (
+            owner.get("worker_pid") == os.getpid()
+            or _pid_is_alive(
+                owner.get("worker_pid"),
+                owner.get("worker_creation_time"),
+            )
+        )
+        lock_is_unverifiable = owner is None
+        if lock_is_live or lock_is_unverifiable:
+            raise JobAlreadyRunningError(
+                "An overlay launcher is active or its lock owner cannot be verified."
+            ) from error
+        launch_lock.unlink(missing_ok=True)
+        descriptor = os.open(launch_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+
+    try:
+        try:
+            launcher_creation_time = (
+                _windows_process_creation_time(os.getpid()) if os.name == "nt" else None
+            )
+        except OSError:
+            launcher_creation_time = None
+        lock_data = {
+            "worker_pid": os.getpid(),
+            "worker_creation_time": launcher_creation_time,
+        }
+        os.write(descriptor, json.dumps(lock_data).encode("utf-8"))
+        with _ACTIVE_OVERLAY_WORKERS_LOCK:
+            active = _ACTIVE_OVERLAY_WORKERS.get((job_id, signature))
+            if active is not None and active.poll() is None:
+                raise JobAlreadyRunningError("Overlay render is already running.")
+
+            progress_path = task_dir / "progress.json"
+            progress = _read_json(progress_path) or {}
+            if type(progress.get("worker_pid")) is int:
+                worker_pid = progress.get("worker_pid")
+                creation_time = progress.get("worker_creation_time")
+                if os.name == "nt" and type(creation_time) is not int:
+                    try:
+                        heartbeat = _read_json(task_dir / "heartbeat.json")
+                    except (OSError, TypeError, ValueError):
+                        heartbeat = None
+                    if (
+                        heartbeat is not None
+                        and heartbeat.get("worker_pid") == worker_pid
+                    ):
+                        creation_time = heartbeat.get("worker_creation_time")
+                worker_state = _pid_state(worker_pid, creation_time)
+                if worker_state is not _ProcessState.DEAD:
+                    if worker_state is _ProcessState.UNKNOWN:
+                        progress.update(
+                            status="stalled",
+                            phase="starting",
+                            message=(
+                                "The previous worker may still be running, but "
+                                "its identity cannot be verified. Retry is disabled."
+                            ),
+                            recovery_state=worker_state.value,
+                            updated_at=_utc_now(),
+                        )
+                        _write_json_atomic(progress_path, progress)
+                    raise JobAlreadyRunningError(
+                        "The previous overlay worker is active or cannot be verified."
+                    )
+            lock_state = _recover_stale_overlay_worker_lock(task_dir, progress)
+            if lock_state is not _ProcessState.DEAD:
+                message = (
+                    "The existing worker is still active; retry is disabled."
+                    if lock_state is _ProcessState.ALIVE
+                    else (
+                        "The existing worker lock cannot be verified safely. "
+                        "Retry is disabled until its owner is confirmed dead."
+                    )
+                )
+                progress.update(
+                    status="stalled",
+                    phase="starting",
+                    message=message,
+                    recovery_state=lock_state.value,
+                    updated_at=_utc_now(),
+                )
+                _write_json_atomic(progress_path, progress)
+                raise JobAlreadyRunningError(
+                    "An overlay worker is active or its lock owner cannot be verified."
+                )
+            if prepare_bundle is not None:
+                prepare_bundle()
+            progress.update(
+                job_id=job_id,
+                signature=signature,
+                status="running",
+                phase="starting",
+                done=0,
+                total=0,
+                message="Starting overlay worker.",
+                worker_pid=None,
+                worker_creation_time=None,
+                updated_at=_utc_now(),
+                error=None,
+            )
+            _write_json_atomic(progress_path, progress)
+            log_file = (task_dir / "worker.log").open("ab")
+            command = [
+                sys.executable,
+                str(OVERLAY_WORKER_PATH),
+                "--job-id",
+                job_id,
+                "--signature",
+                signature,
+                "--jobs-root",
+                str(JOBS_ROOT),
+            ]
+            try:
+                process = subprocess.Popen(
+                    command,
+                    cwd=PROJECT_ROOT,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    creationflags=(
+                        subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                    ),
+                )
+            except OSError:
+                log_file.close()
+                raise
+            log_file.close()
+            _ACTIVE_OVERLAY_WORKERS[(job_id, signature)] = process
+            progress = _read_json(progress_path) or progress
+            progress.update(
+                worker_pid=process.pid,
+                worker_creation_time=(
+                    _windows_process_creation_time(process.pid)
+                    if os.name == "nt"
+                    else None
+                ),
+                updated_at=_utc_now(),
+            )
+            _write_json_atomic(progress_path, progress)
+    except OSError as error:
+        progress_path = task_dir / "progress.json"
+        progress = _read_json(progress_path) or {}
+        progress.update(
+            status="failed",
+            phase="failed",
+            message=f"Could not start overlay worker: {error}",
+            error={"type": type(error).__name__, "message": str(error)},
+            updated_at=_utc_now(),
+        )
+        _write_json_atomic(progress_path, progress)
+        raise
+    finally:
+        os.close(descriptor)
+        launch_lock.unlink(missing_ok=True)
+
+
+def _render_pipeline_overlay(
+    job_id: str,
+    job_dir: Path,
+    manifest: dict[str, object],
+    ball_track: pd.DataFrame | None,
+    bounces: pd.DataFrame | None,
+    pose: pd.DataFrame | None,
+    strokes: list[dict[str, object]] | None,
+    calibration_sha256: str | None,
+    *,
+    ball_read_error: Exception | None,
+    pose_read_error: Exception | None,
+    strokes_read_error: Exception | None,
+) -> None:
+    st.subheader("Annotated overlay")
+    if ball_read_error is not None or ball_track is None:
+        detail = f": {ball_read_error}" if ball_read_error else ""
+        st.error(f"Could not prepare the ball track for overlay{detail}")
+        return
+    if pose_read_error is not None or pose is None:
+        detail = f": {pose_read_error}" if pose_read_error else ""
+        st.error(f"Could not prepare pose detections for overlay{detail}")
+        return
+    if strokes_read_error is not None or strokes is None:
+        detail = f": {strokes_read_error}" if strokes_read_error else ""
+        st.error(f"Could not prepare stroke events for overlay{detail}")
+        return
+    if bounces is None or calibration_sha256 is None:
+        st.error("Could not prepare mapped bounce results for overlay.")
+        return
+
+    try:
+        signature, components, signature_payload = _pipeline_overlay_signature(
+            job_id,
+            manifest,
+            calibration_sha256,
+        )
+    except ValueError as error:
+        st.error(f"Could not identify overlay inputs: {error}")
+        return
+
+    task_dir = _overlay_task_dir(job_dir, signature)
+    output_path = job_dir / f"annotated-overlay-{signature}.mp4"
+    progress = _load_overlay_task(job_id, signature, task_dir)
+
+    def prepare_bundle() -> None:
+        _write_overlay_bundle(
+            task_dir,
+            job_id,
+            signature,
+            components,
+            signature_payload,
+            ball_track,
+            bounces,
+            pose,
+            strokes,
+        )
+
+    if progress is None:
+        try:
+            _launch_overlay_worker(
+                job_id,
+                signature,
+                task_dir,
+                prepare_bundle=prepare_bundle,
+            )
+        except (OSError, TypeError, ValueError, JobAlreadyRunningError) as error:
+            st.error(f"Could not start overlay rendering: {error}")
+            return
+        progress = _load_overlay_task(job_id, signature, task_dir)
+
+    status = progress.get("status") if progress is not None else "unknown"
+    if status == "completed":
+        expected_size = progress.get("output_size")
+        expected_mtime = progress.get("output_mtime_ns")
+        output_stat = output_path.stat() if output_path.is_file() else None
+        if (
+            output_stat is None
+            or output_stat.st_size <= 0
+            or output_stat.st_size != expected_size
+            or output_stat.st_mtime_ns != expected_mtime
+        ):
+            progress.update(
+                status="failed",
+                phase="failed",
+                message="The completed overlay output is missing or incomplete.",
+                error={
+                    "type": "IncompleteOverlay",
+                    "message": "Retry the overlay render to regenerate the output.",
+                },
+                updated_at=_utc_now(),
+            )
+            _write_json_atomic(task_dir / "progress.json", progress)
+            status = "failed"
+    if status in ("running", "stalled", "starting"):
+        phase = progress.get("phase", "starting")
+        done = progress.get("done")
+        total = progress.get("total")
+        st.info(str(progress.get("message", "Overlay rendering is in progress.")))
+        if type(done) is int and type(total) is int and total > 0:
+            if phase == "rendering":
+                st.progress(min(0.9, max(0.0, 0.9 * done / total)))
+                st.caption(f"Rendering: {done:,} / {total:,} frames")
+            elif phase == "encoding":
+                st.progress(0.9)
+                st.caption("Encoding the complete video.")
+            elif phase == "complete":
+                st.progress(1.0)
+        if status == "stalled":
+            st.warning(str(progress.get("message", "Retry is disabled.")))
+        return
+
+    if status == "failed":
+        error = progress.get("error")
+        if isinstance(error, dict):
+            st.error(
+                f"Overlay rendering failed: {error.get('message', 'Unknown error.')}"
+            )
+        worker_alive = _overlay_worker_is_alive(
+            job_id,
+            signature,
+            task_dir,
+            progress,
+        )
+        if worker_alive:
+            st.info(
+                "The previous worker is alive or its identity cannot be verified; "
+                "retry is disabled."
+            )
+        if st.button(
+            "Retry overlay rendering",
+            key=f"pipeline_overlay_retry_{job_id}",
+            disabled=worker_alive,
+        ):
+            try:
+                _launch_overlay_worker(
+                    job_id,
+                    signature,
+                    task_dir,
+                    prepare_bundle=prepare_bundle,
+                )
+            except (OSError, TypeError, ValueError, JobAlreadyRunningError) as error:
+                st.error(f"Could not retry overlay rendering: {error}")
+        return
+
+    if (
+        status != "completed"
+        or progress.get("signature") != signature
+        or not output_path.is_file()
+        or output_path.stat().st_size <= 0
+    ):
+        st.error("Overlay task did not produce a completed video.")
+        return
+
+    warning = progress.get("warning")
+    if isinstance(warning, str) and warning:
+        st.warning(warning)
+    st.video(str(output_path))
+    st.download_button(
+        "Download annotated video",
+        data=lambda: output_path.read_bytes(),
+        file_name=output_path.name,
+        mime="video/mp4",
+        key=f"pipeline_overlay_download_{job_id}",
+    )
 
 
 def _render_results(job_id: str, manifest: dict[str, object] | None) -> None:
@@ -883,6 +1657,8 @@ def _render_results(job_id: str, manifest: dict[str, object] | None) -> None:
     ball_read_error = None
     pose_data = None
     pose_read_error = None
+    stroke_events = None
+    strokes_read_error = None
     for stage_name, filename, label in outputs:
         stage = stages.get(stage_name)
         path = job_dir / filename
@@ -900,6 +1676,12 @@ def _render_results(job_id: str, manifest: dict[str, object] | None) -> None:
             content = path.read_bytes()
         except OSError as error:
             st.error(f"Could not read {label.lower()} output: {error}")
+            if stage_name == "ball":
+                ball_read_error = error
+            elif stage_name == "pose":
+                pose_read_error = error
+            else:
+                strokes_read_error = error
             continue
         st.download_button(
             f"Download {filename}",
@@ -910,7 +1692,7 @@ def _render_results(job_id: str, manifest: dict[str, object] | None) -> None:
         )
         if filename.endswith(".csv"):
             try:
-                data = pd.read_csv(path)
+                data = pd.read_csv(io.BytesIO(content))
             except (
                 OSError,
                 UnicodeDecodeError,
@@ -934,7 +1716,14 @@ def _render_results(job_id: str, manifest: dict[str, object] | None) -> None:
                 events = json.loads(content.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as error:
                 st.error(f"Could not read {label.lower()}: {error}")
+                strokes_read_error = error
             else:
+                if isinstance(events, list):
+                    stroke_events = events
+                else:
+                    strokes_read_error = ValueError(
+                        "Stroke events must be a JSON list."
+                    )
                 if events:
                     st.dataframe(pd.DataFrame(events), use_container_width=True)
                 else:
@@ -945,12 +1734,37 @@ def _render_results(job_id: str, manifest: dict[str, object] | None) -> None:
         _render_pose_heatmap(job_dir, manifest, pose_data, pose_read_error)
     ball_stage = stages.get("ball")
     if isinstance(ball_stage, dict) and ball_stage.get("status") == "completed":
-        _render_pipeline_bounce_map(
+        bounce_data = _render_pipeline_bounce_map(
             job_id,
             job_dir,
             manifest,
             ball_data,
             ball_read_error,
+        )
+    else:
+        bounce_data = None
+
+    if all(
+        isinstance(stages.get(name), dict) and stages[name].get("status") == "completed"
+        for name in ("ball", "pose", "strokes")
+    ):
+        cleaned_track = None
+        mapped_bounces = None
+        calibration_sha256 = None
+        if bounce_data is not None:
+            cleaned_track, mapped_bounces, calibration_sha256 = bounce_data
+        _render_pipeline_overlay(
+            job_id,
+            job_dir,
+            manifest,
+            cleaned_track,
+            mapped_bounces,
+            pose_data,
+            stroke_events,
+            calibration_sha256,
+            ball_read_error=ball_read_error,
+            pose_read_error=pose_read_error,
+            strokes_read_error=strokes_read_error,
         )
 
 
