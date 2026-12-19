@@ -22,8 +22,17 @@ from courtvision.analysis import (
     clean_positions,
     render_heatmap,
 )
-from courtvision.calibration import calibration_to_dict, get_reference_points
+from courtvision.ball_tracking import bounces_to_court
+from courtvision.calibration import (
+    calibration_from_dict,
+    calibration_to_dict,
+    get_reference_points,
+)
 from courtvision.pipeline import JobAlreadyRunningError
+from courtvision.ui.bounce_ui import (
+    _detect_bounce_candidates,
+    _render_bounce_results,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 JOBS_ROOT = PROJECT_ROOT / "data" / "jobs"
@@ -32,6 +41,7 @@ _PROGRESS_NAME = "progress.json"
 _LOG_NAME = "worker.log"
 _HEARTBEAT_NAME = "worker.heartbeat"
 _HEARTBEAT_STALE_SECONDS = 30 * 60
+_PIPELINE_BOUNCE_CACHE_KEY = "pipeline_bounce_map_cache"
 _ACTIVE_WORKERS: dict[str, subprocess.Popen] = {}
 _ACTIVE_WORKERS_LOCK = threading.Lock()
 
@@ -739,6 +749,125 @@ def _render_pose_heatmap(
     st.image(heatmap_image, use_container_width=True)
 
 
+def _load_job_homography(
+    job_dir: Path,
+    manifest: dict[str, object],
+) -> tuple[np.ndarray, str]:
+    inputs = manifest.get("inputs")
+    calibration_name = (
+        inputs.get("calibration_file") if isinstance(inputs, dict) else None
+    )
+    expected_sha256 = (
+        inputs.get("calibration_sha256") if isinstance(inputs, dict) else None
+    )
+    if (
+        not isinstance(calibration_name, str)
+        or not calibration_name
+        or Path(calibration_name).name != calibration_name
+        or calibration_name in (".", "..")
+    ):
+        raise ValueError("Job manifest has no valid saved calibration filename.")
+    if not isinstance(expected_sha256, str) or not expected_sha256:
+        raise ValueError("Job manifest has no saved calibration SHA-256.")
+
+    calibration_path = job_dir / calibration_name
+    if calibration_path.is_symlink():
+        raise ValueError("Saved calibration must be a regular job file.")
+    try:
+        calibration_path = calibration_path.resolve()
+        calibration_path.relative_to(job_dir.resolve())
+    except (OSError, ValueError) as error:
+        raise ValueError(
+            "Saved calibration path is outside the job directory."
+        ) from error
+
+    try:
+        contents = calibration_path.read_bytes()
+        actual_sha256 = hashlib.sha256(contents).hexdigest()
+        calibration_data = json.loads(contents.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"Could not read saved job calibration: {error}") from error
+    if actual_sha256 != expected_sha256:
+        raise ValueError("Saved job calibration SHA-256 does not match the manifest.")
+    try:
+        homography = calibration_from_dict(calibration_data)["H"]
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Saved job calibration is invalid: {error}") from error
+    return homography, actual_sha256
+
+
+def _render_pipeline_bounce_map(
+    job_id: str,
+    job_dir: Path,
+    manifest: dict[str, object],
+    ball_data: pd.DataFrame | None,
+    ball_read_error: Exception | None,
+) -> None:
+    st.subheader("Bounce map")
+    if ball_read_error is not None:
+        st.error(f"Could not read ball detections for bounce map: {ball_read_error}")
+        return
+    if ball_data is None:
+        st.error("Could not generate bounce map: ball detections are unavailable.")
+        return
+
+    stages = manifest.get("stages")
+    ball_stage = stages.get("ball") if isinstance(stages, dict) else None
+    ball_sha256 = (
+        ball_stage.get("output_sha256") if isinstance(ball_stage, dict) else None
+    )
+    if not isinstance(ball_sha256, str) or not ball_sha256:
+        st.error("Could not generate bounce map: ball output SHA-256 is missing.")
+        return
+
+    try:
+        homography, calibration_sha256 = _load_job_homography(job_dir, manifest)
+    except (OSError, TypeError, ValueError) as error:
+        st.error(f"Could not load calibration for bounce map: {error}")
+        return
+
+    court_type = "singles"
+    band_ft = 1.0
+    cache_signature = (
+        job_id,
+        ball_sha256,
+        calibration_sha256,
+        court_type,
+        band_ft,
+    )
+    cache = st.session_state.get(_PIPELINE_BOUNCE_CACHE_KEY)
+    if (
+        isinstance(cache, dict)
+        and cache.get("signature") == cache_signature
+        and isinstance(cache.get("bounces"), pd.DataFrame)
+    ):
+        bounces = cache["bounces"]
+    else:
+        try:
+            candidates = _detect_bounce_candidates(ball_data)
+            bounces = bounces_to_court(
+                candidates,
+                homography,
+                court_type=court_type,
+                band_ft=band_ft,
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            st.error(f"Could not generate bounce map: {error}")
+            return
+        st.session_state[_PIPELINE_BOUNCE_CACHE_KEY] = {
+            "signature": cache_signature,
+            "bounces": bounces,
+        }
+
+    try:
+        _render_bounce_results(
+            bounces,
+            key_prefix=f"pipeline_{job_id}_",
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        st.error(f"Could not render bounce map: {error}")
+
+
 def _render_results(job_id: str, manifest: dict[str, object] | None) -> None:
     job_dir = JOBS_ROOT / job_id
     stages = manifest.get("stages") if manifest is not None else None
@@ -750,6 +879,8 @@ def _render_results(job_id: str, manifest: dict[str, object] | None) -> None:
         ("pose", "pose_detections.csv", "Pose detections"),
         ("strokes", "strokes.json", "Stroke events"),
     )
+    ball_data = None
+    ball_read_error = None
     pose_data = None
     pose_read_error = None
     for stage_name, filename, label in outputs:
@@ -788,11 +919,15 @@ def _render_results(job_id: str, manifest: dict[str, object] | None) -> None:
                 ValueError,
             ) as error:
                 st.error(f"Could not read {label.lower()}: {error}")
-                if stage_name == "pose":
+                if stage_name == "ball":
+                    ball_read_error = error
+                elif stage_name == "pose":
                     pose_read_error = error
             else:
                 st.dataframe(data, use_container_width=True)
-                if stage_name == "pose":
+                if stage_name == "ball":
+                    ball_data = data
+                elif stage_name == "pose":
                     pose_data = data
         else:
             try:
@@ -808,6 +943,15 @@ def _render_results(job_id: str, manifest: dict[str, object] | None) -> None:
     pose_stage = stages.get("pose")
     if isinstance(pose_stage, dict) and pose_stage.get("status") == "completed":
         _render_pose_heatmap(job_dir, manifest, pose_data, pose_read_error)
+    ball_stage = stages.get("ball")
+    if isinstance(ball_stage, dict) and ball_stage.get("status") == "completed":
+        _render_pipeline_bounce_map(
+            job_id,
+            job_dir,
+            manifest,
+            ball_data,
+            ball_read_error,
+        )
 
 
 def _render_worker_log(job_id: str) -> None:

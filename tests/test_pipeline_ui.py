@@ -354,6 +354,7 @@ def _streamlit_spy(monkeypatch):
             image=record("image"),
             error=record("error"),
             info=record("info"),
+            session_state={},
         ),
     )
     return calls
@@ -420,9 +421,9 @@ def test_completed_results_render_heatmap_after_existing_outputs_and_downloads(
     pose_dataframe = [call[1][0] for call in calls if call[0] == "dataframe"][-1]
     assert heatmap_inputs == [pose_dataframe]
     assert read_paths.count(job_dir / "saved-poses.csv") == 1
-    assert calls[-2][0] == "subheader"
-    assert calls[-2][1] == ("Player heatmap",)
-    assert calls[-1][0] == "image"
+    subheaders = [call[1][0] for call in calls if call[0] == "subheader"]
+    assert subheaders[-2:] == ["Player heatmap", "Bounce map"]
+    assert calls[-3][0] == "image"
 
 
 def test_heatmap_uses_fallback_fps_when_timestamps_are_unusable(
@@ -573,3 +574,337 @@ def test_unreadable_pose_output_does_not_block_other_downloads(tmp_path, monkeyp
     errors = [call[1][0] for call in calls if call[0] == "error"]
     assert downloads == ["Download ball_detections.csv", "Download strokes.json"]
     assert any("Could not read pose detections output" in message for message in errors)
+
+
+_BOUNCE_CSV = (
+    "frame_index,time_sec,detected,confidence,center_x_px,center_y_px,"
+    "bbox_x1,bbox_y1,bbox_x2,bbox_y2\n"
+    "0,0,1,0.9,10,20,5,15,15,25\n"
+)
+
+
+def _valid_saved_calibration():
+    court_points = [(0.0, 0.0), (36.0, 0.0), (36.0, 78.0), (0.0, 78.0)]
+    return json.dumps(
+        pipeline_ui.calibration_to_dict(
+            court_points,
+            court_points,
+            np.eye(3),
+            "doubles_corners",
+            (36, 78),
+        )
+    ).encode("utf-8")
+
+
+def _write_bounce_job(
+    tmp_path,
+    *,
+    ball_contents=_BOUNCE_CSV,
+    calibration_contents=None,
+    write_calibration=True,
+):
+    job_id = "bounce-job"
+    job_dir = tmp_path / job_id
+    job_dir.mkdir()
+    if ball_contents is not None:
+        ball_bytes = (
+            ball_contents.encode("utf-8")
+            if isinstance(ball_contents, str)
+            else ball_contents
+        )
+        (job_dir / "ball_detections.csv").write_bytes(ball_bytes)
+    else:
+        ball_bytes = b""
+
+    calibration_bytes = (
+        _valid_saved_calibration()
+        if calibration_contents is None
+        else calibration_contents
+    )
+    if write_calibration:
+        (job_dir / "calibration-job.json").write_bytes(calibration_bytes)
+
+    manifest = {
+        "inputs": {
+            "calibration_file": "calibration-job.json",
+            "calibration_sha256": hashlib.sha256(calibration_bytes).hexdigest(),
+        },
+        "stages": {
+            "ball": {
+                "status": "completed",
+                "output": "ball_detections.csv",
+                "output_sha256": hashlib.sha256(ball_bytes).hexdigest(),
+            }
+        },
+    }
+    return job_id, job_dir, manifest
+
+
+def test_pipeline_bounce_map_reuses_ball_dataframe_and_reads_csv_once(
+    tmp_path,
+    monkeypatch,
+):
+    job_id, _job_dir, manifest = _write_bounce_job(tmp_path)
+    monkeypatch.setattr(pipeline_ui, "JOBS_ROOT", tmp_path)
+    calls = _streamlit_spy(monkeypatch)
+    original_read_csv = pipeline_ui.pd.read_csv
+    reads = []
+    loaded_data = []
+    candidate_inputs = []
+    rendered = []
+
+    def track_read_csv(path, *args, **kwargs):
+        reads.append(path)
+        data = original_read_csv(path, *args, **kwargs)
+        loaded_data.append(data)
+        return data
+
+    def detect(data):
+        candidate_inputs.append(data)
+        return pipeline_ui.pd.DataFrame(
+            columns=("frame_index", "time_sec", "x_px", "y_px")
+        )
+
+    mapped_bounces = pipeline_ui.pd.DataFrame()
+    monkeypatch.setattr(pipeline_ui.pd, "read_csv", track_read_csv)
+    monkeypatch.setattr(pipeline_ui, "_detect_bounce_candidates", detect)
+    monkeypatch.setattr(
+        pipeline_ui,
+        "bounces_to_court",
+        lambda candidates, homography, **kwargs: mapped_bounces,
+    )
+    monkeypatch.setattr(
+        pipeline_ui,
+        "_render_bounce_results",
+        lambda bounces, **kwargs: rendered.append((bounces, kwargs)),
+    )
+
+    pipeline_ui._render_results(job_id, manifest)
+
+    assert reads == [tmp_path / job_id / "ball_detections.csv"]
+    assert candidate_inputs == [loaded_data[0]]
+    assert rendered == [
+        (
+            mapped_bounces,
+            {"key_prefix": f"pipeline_{job_id}_"},
+        )
+    ]
+    assert [call[0] for call in calls].count("download") == 1
+    assert [call[0] for call in calls].count("dataframe") == 1
+
+
+def test_pipeline_bounce_results_are_cached_across_renders(tmp_path, monkeypatch):
+    job_id, _job_dir, manifest = _write_bounce_job(tmp_path)
+    monkeypatch.setattr(pipeline_ui, "JOBS_ROOT", tmp_path)
+    _streamlit_spy(monkeypatch)
+    detect_calls = []
+    map_calls = []
+    render_calls = []
+    monkeypatch.setattr(
+        pipeline_ui,
+        "_detect_bounce_candidates",
+        lambda _data: (
+            detect_calls.append(True)
+            or pipeline_ui.pd.DataFrame(
+                columns=("frame_index", "time_sec", "x_px", "y_px")
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        pipeline_ui,
+        "bounces_to_court",
+        lambda candidates, _homography, **_kwargs: (
+            map_calls.append(True) or pipeline_ui.pd.DataFrame()
+        ),
+    )
+    monkeypatch.setattr(
+        pipeline_ui,
+        "_render_bounce_results",
+        lambda *_args, **_kwargs: render_calls.append(True),
+    )
+
+    pipeline_ui._render_results(job_id, manifest)
+    pipeline_ui._render_results(job_id, manifest)
+
+    assert detect_calls == [True]
+    assert map_calls == [True]
+    assert render_calls == [True, True]
+
+
+@pytest.mark.parametrize(
+    ("calibration_contents", "write_calibration", "expected_message"),
+    [
+        (None, False, "Could not read saved job calibration"),
+        (b"{invalid", True, "Could not read saved job calibration"),
+        (b"{}", True, "Saved job calibration is invalid"),
+    ],
+)
+def test_pipeline_bounce_map_reports_missing_or_invalid_calibration(
+    tmp_path,
+    monkeypatch,
+    calibration_contents,
+    write_calibration,
+    expected_message,
+):
+    job_id, _job_dir, manifest = _write_bounce_job(
+        tmp_path,
+        calibration_contents=calibration_contents,
+        write_calibration=write_calibration,
+    )
+    monkeypatch.setattr(pipeline_ui, "JOBS_ROOT", tmp_path)
+    calls = _streamlit_spy(monkeypatch)
+    rendered = []
+    monkeypatch.setattr(
+        pipeline_ui,
+        "_render_bounce_results",
+        lambda *_args, **_kwargs: rendered.append(True),
+    )
+
+    pipeline_ui._render_results(job_id, manifest)
+
+    errors = [call[1][0] for call in calls if call[0] == "error"]
+    assert any(expected_message in message for message in errors)
+    assert not rendered
+    assert [call[0] for call in calls].count("download") == 1
+    assert [call[0] for call in calls].count("dataframe") == 1
+
+
+@pytest.mark.parametrize(
+    ("ball_contents", "expected_message"),
+    [
+        (None, "ball detections are unavailable"),
+        (b"\xff", "Could not read ball detections for bounce map"),
+        ("wrong_header\n1\n", "missing required columns"),
+    ],
+)
+def test_pipeline_bounce_map_reports_missing_or_invalid_ball_data(
+    tmp_path,
+    monkeypatch,
+    ball_contents,
+    expected_message,
+):
+    job_id, _job_dir, manifest = _write_bounce_job(
+        tmp_path,
+        ball_contents=ball_contents,
+    )
+    monkeypatch.setattr(pipeline_ui, "JOBS_ROOT", tmp_path)
+    calls = _streamlit_spy(monkeypatch)
+    rendered = []
+    monkeypatch.setattr(
+        pipeline_ui,
+        "_render_bounce_results",
+        lambda *_args, **_kwargs: rendered.append(True),
+    )
+
+    pipeline_ui._render_results(job_id, manifest)
+
+    errors = [call[1][0] for call in calls if call[0] == "error"]
+    assert any(expected_message in message for message in errors)
+    assert not rendered
+
+
+def test_ball_output_hash_change_invalidates_cached_bounce_results(
+    tmp_path,
+    monkeypatch,
+):
+    job_id, _job_dir, manifest = _write_bounce_job(tmp_path)
+    monkeypatch.setattr(pipeline_ui, "JOBS_ROOT", tmp_path)
+    _streamlit_spy(monkeypatch)
+    detect_calls = []
+    monkeypatch.setattr(
+        pipeline_ui,
+        "_detect_bounce_candidates",
+        lambda _data: (
+            detect_calls.append(True)
+            or pipeline_ui.pd.DataFrame(
+                columns=("frame_index", "time_sec", "x_px", "y_px")
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        pipeline_ui,
+        "bounces_to_court",
+        lambda *_args, **_kwargs: pipeline_ui.pd.DataFrame(),
+    )
+    monkeypatch.setattr(
+        pipeline_ui, "_render_bounce_results", lambda *_args, **_kwargs: None
+    )
+
+    pipeline_ui._render_results(job_id, manifest)
+    manifest["stages"]["ball"]["output_sha256"] = "changed-output-hash"
+    pipeline_ui._render_results(job_id, manifest)
+
+    assert detect_calls == [True, True]
+
+
+def test_failed_bounce_detection_is_not_cached(tmp_path, monkeypatch):
+    job_id, _job_dir, manifest = _write_bounce_job(tmp_path)
+    monkeypatch.setattr(pipeline_ui, "JOBS_ROOT", tmp_path)
+    calls = _streamlit_spy(monkeypatch)
+    detect_calls = []
+    rendered = []
+
+    def detect(_data):
+        detect_calls.append(True)
+        if len(detect_calls) == 1:
+            raise ValueError("temporary failure")
+        return pipeline_ui.pd.DataFrame(
+            columns=("frame_index", "time_sec", "x_px", "y_px")
+        )
+
+    monkeypatch.setattr(pipeline_ui, "_detect_bounce_candidates", detect)
+    monkeypatch.setattr(
+        pipeline_ui,
+        "bounces_to_court",
+        lambda *_args, **_kwargs: pipeline_ui.pd.DataFrame(),
+    )
+    monkeypatch.setattr(
+        pipeline_ui,
+        "_render_bounce_results",
+        lambda *_args, **_kwargs: rendered.append(True),
+    )
+
+    pipeline_ui._render_results(job_id, manifest)
+    pipeline_ui._render_results(job_id, manifest)
+
+    assert detect_calls == [True, True]
+    assert rendered == [True]
+    assert any(
+        "temporary failure" in call[1][0] for call in calls if call[0] == "error"
+    )
+
+
+def test_bounce_render_failure_does_not_remove_existing_results(
+    tmp_path,
+    monkeypatch,
+):
+    job_id, _job_dir, manifest = _write_bounce_job(tmp_path)
+    monkeypatch.setattr(pipeline_ui, "JOBS_ROOT", tmp_path)
+    calls = _streamlit_spy(monkeypatch)
+    monkeypatch.setattr(
+        pipeline_ui,
+        "_detect_bounce_candidates",
+        lambda _data: pipeline_ui.pd.DataFrame(
+            columns=("frame_index", "time_sec", "x_px", "y_px")
+        ),
+    )
+    monkeypatch.setattr(
+        pipeline_ui,
+        "bounces_to_court",
+        lambda *_args, **_kwargs: pipeline_ui.pd.DataFrame(),
+    )
+
+    def fail_render(*_args, **_kwargs):
+        raise ValueError("cannot render map")
+
+    monkeypatch.setattr(pipeline_ui, "_render_bounce_results", fail_render)
+
+    pipeline_ui._render_results(job_id, manifest)
+
+    assert [call[0] for call in calls].count("download") == 1
+    assert [call[0] for call in calls].count("dataframe") == 1
+    assert any(
+        "Could not render bounce map: cannot render map" in call[1][0]
+        for call in calls
+        if call[0] == "error"
+    )

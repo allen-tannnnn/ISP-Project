@@ -16,7 +16,6 @@ from courtvision.ball_tracking import (
 )
 from courtvision.calibration import court_to_diagram, draw_top_down_court
 
-
 _REQUIRED_COLUMNS = {
     "frame_index",
     "time_sec",
@@ -34,6 +33,29 @@ def _result_signature(upload, homography: np.ndarray) -> tuple[str, str, str]:
     matrix = np.asarray(homography, dtype=np.float64)
     homography_digest = hashlib.sha256(matrix.tobytes()).hexdigest()
     return upload.name, csv_digest, homography_digest
+
+
+def _detect_bounce_candidates(detections: pd.DataFrame) -> pd.DataFrame:
+    missing_columns = _REQUIRED_COLUMNS.difference(detections.columns)
+    if missing_columns:
+        raise ValueError(
+            "Ball detections CSV is missing required columns: "
+            + ", ".join(sorted(missing_columns))
+        )
+    frame_indices = pd.to_numeric(
+        detections["frame_index"],
+        errors="coerce",
+    ).to_numpy(dtype=float, na_value=np.nan)
+    times = pd.to_numeric(
+        detections["time_sec"],
+        errors="coerce",
+    ).to_numpy(dtype=float, na_value=np.nan)
+    valid_fps_rows = np.isfinite(frame_indices) & np.isfinite(times) & (times > 0)
+    fps_values = frame_indices[valid_fps_rows] / times[valid_fps_rows]
+    fps_values = fps_values[np.isfinite(fps_values) & (fps_values > 0)]
+    fps = float(np.median(fps_values)) if fps_values.size else 60.0
+    cleaned = clean_ball_track(detections, fps=fps)
+    return detect_bounces(cleaned)
 
 
 def render_bounce_map() -> None:
@@ -98,22 +120,8 @@ def render_bounce_map() -> None:
             )
             return
 
-        frame_indices = pd.to_numeric(
-            detections["frame_index"],
-            errors="coerce",
-        ).to_numpy(dtype=float, na_value=np.nan)
-        times = pd.to_numeric(
-            detections["time_sec"],
-            errors="coerce",
-        ).to_numpy(dtype=float, na_value=np.nan)
-        valid_fps_rows = np.isfinite(frame_indices) & np.isfinite(times) & (times > 0)
-        fps_values = frame_indices[valid_fps_rows] / times[valid_fps_rows]
-        fps_values = fps_values[np.isfinite(fps_values) & (fps_values > 0)]
-        fps = float(np.median(fps_values)) if fps_values.size else 60.0
-
         try:
-            cleaned = clean_ball_track(detections, fps=fps)
-            candidates = detect_bounces(cleaned)
+            candidates = _detect_bounce_candidates(detections)
         except (KeyError, TypeError, ValueError) as error:
             st.error(f"Could not detect ball bounces: {error}")
             return
@@ -144,10 +152,18 @@ def render_bounce_map() -> None:
     if bounces is None:
         return
 
+    _render_bounce_results(bounces)
+
+
+def _render_bounce_results(
+    bounces: pd.DataFrame,
+    *,
+    key_prefix: str = "",
+) -> None:
     show_offcourt = st.checkbox(
         "Show off-court candidates",
         value=False,
-        key="show_offcourt_bounces",
+        key=f"{key_prefix}show_offcourt_bounces",
     )
     if show_offcourt:
         within_diagram = (
@@ -183,13 +199,11 @@ def render_bounce_map() -> None:
         calls,
     ):
         if not np.isfinite((court_x, court_y)).all() or not (
-            -HEATMAP_MARGIN_X_FT
-            <= court_x
-            <= 36.0 + HEATMAP_MARGIN_X_FT
+            -HEATMAP_MARGIN_X_FT <= court_x <= 36.0 + HEATMAP_MARGIN_X_FT
             and -HEATMAP_MARGIN_Y_FT <= court_y <= 78.0
         ):
             continue
-        center = tuple(int(round(value)) for value in diagram_point)
+        center = tuple(round(float(value)) for value in diagram_point)
         cv2.circle(court_image, center, 8, (12, 19, 21), thickness=cv2.FILLED)
         cv2.circle(
             court_image,
@@ -243,14 +257,14 @@ def render_bounce_map() -> None:
     cross_net_only = st.checkbox(
         "Only cross-net shots",
         value=True,
-        key="speed_cross_net_only",
+        key=f"{key_prefix}speed_cross_net_only",
     )
     minimum_distance_ft = st.number_input(
         "Minimum distance (ft)",
         min_value=0.0,
         value=20.0,
         step=1.0,
-        key="speed_min_distance_ft",
+        key=f"{key_prefix}speed_min_distance_ft",
     )
     speed_estimates = estimate_speeds(
         bounces,
@@ -280,7 +294,7 @@ def render_bounce_map() -> None:
     st.dataframe(
         speed_estimates,
         use_container_width=True,
-        key="bounce_speed_estimates",
+        key=f"{key_prefix}bounce_speed_estimates",
     )
     st.caption(
         "Estimated from the horizontal distance between consecutive bounces. "
