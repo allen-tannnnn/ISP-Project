@@ -11,9 +11,17 @@ import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 
+from courtvision.analysis import (
+    HEATMAP_MARGIN_X_FT,
+    HEATMAP_MARGIN_Y_FT,
+    build_heatmap,
+    clean_positions,
+    render_heatmap,
+)
 from courtvision.calibration import calibration_to_dict, get_reference_points
 from courtvision.pipeline import JobAlreadyRunningError
 
@@ -566,6 +574,171 @@ def _elapsed_seconds(progress: dict[str, object]) -> float | None:
     return max(0.0, (finished - started).total_seconds())
 
 
+def _infer_pose_fps(data: pd.DataFrame) -> float:
+    if not {"frame_index", "time_sec"}.issubset(data.columns):
+        return 30.0
+
+    frame_indices = pd.to_numeric(data["frame_index"], errors="coerce")
+    timestamps = pd.to_numeric(data["time_sec"], errors="coerce")
+    valid = np.isfinite(frame_indices) & np.isfinite(timestamps)
+    if not valid.any():
+        return 30.0
+
+    samples = pd.DataFrame(
+        {
+            "frame_index": frame_indices[valid],
+            "time_sec": timestamps[valid],
+        }
+    )
+    samples = (
+        samples.groupby("frame_index", as_index=False)["time_sec"]
+        .median()
+        .sort_values("frame_index", kind="stable")
+    )
+    frame_differences = samples["frame_index"].diff().to_numpy(dtype=np.float64)
+    time_differences = samples["time_sec"].diff().to_numpy(dtype=np.float64)
+    valid_differences = (
+        np.isfinite(frame_differences)
+        & np.isfinite(time_differences)
+        & (frame_differences > 0)
+        & (time_differences > 0)
+    )
+    if not valid_differences.any():
+        return 30.0
+
+    estimates = (
+        frame_differences[valid_differences] / time_differences[valid_differences]
+    )
+    estimates = estimates[
+        np.isfinite(estimates) & (estimates >= 1) & (estimates <= 240)
+    ]
+    if not estimates.size:
+        return 30.0
+    return float(np.median(estimates))
+
+
+def _pose_output_path(
+    job_dir: Path,
+    manifest: dict[str, object],
+) -> tuple[Path | None, str | None]:
+    stages = manifest.get("stages")
+    pose_stage = stages.get("pose") if isinstance(stages, dict) else None
+    if not isinstance(pose_stage, dict) or pose_stage.get("status") != "completed":
+        return None, None
+
+    output = pose_stage.get("output")
+    if not isinstance(output, str) or not output:
+        return None, "Could not generate player heatmap: pose output path is missing."
+    try:
+        job_directory = job_dir.resolve()
+        pose_path = (job_dir / output).resolve()
+        pose_path.relative_to(job_directory)
+    except (OSError, ValueError):
+        return None, "Could not generate player heatmap: pose output path is invalid."
+    if not pose_path.is_file():
+        return (
+            None,
+            f"Could not generate player heatmap: pose CSV is missing ({output}).",
+        )
+    return pose_path, None
+
+
+def _render_pose_heatmap(
+    job_dir: Path,
+    manifest: dict[str, object],
+    data: pd.DataFrame | None,
+    read_error: Exception | None = None,
+) -> None:
+    pose_path, path_error = _pose_output_path(job_dir, manifest)
+    if path_error is not None:
+        st.error(path_error)
+        return
+    if pose_path is None:
+        return
+    if isinstance(read_error, pd.errors.EmptyDataError):
+        st.error("Could not generate player heatmap: pose CSV is empty.")
+        return
+    if read_error is not None:
+        st.error(f"Could not read pose CSV for player heatmap: {read_error}")
+        return
+    if data is None:
+        st.error("Could not read pose CSV for player heatmap: CSV data is unavailable.")
+        return
+    if data.empty:
+        st.error("Could not generate player heatmap: pose CSV contains no detections.")
+        return
+
+    required_columns = {"frame_index", "side", "court_x_ft", "court_y_ft"}
+    missing_columns = required_columns.difference(data.columns)
+    if missing_columns:
+        st.error(
+            "Could not generate player heatmap: pose CSV is missing required "
+            "columns: " + ", ".join(sorted(missing_columns))
+        )
+        return
+
+    configuration = manifest.get("configuration")
+    parameters = (
+        configuration.get("parameters") if isinstance(configuration, dict) else None
+    )
+    pose_parameters = parameters.get("pose") if isinstance(parameters, dict) else None
+    frame_step = (
+        pose_parameters.get("step") if isinstance(pose_parameters, dict) else None
+    )
+    if (
+        isinstance(frame_step, bool)
+        or not isinstance(frame_step, int)
+        or frame_step < 1
+    ):
+        st.error(
+            "Could not generate player heatmap: pose sampling step is missing or invalid."
+        )
+        return
+
+    frame_indices = pd.to_numeric(data["frame_index"], errors="coerce")
+    court_x = pd.to_numeric(data["court_x_ft"], errors="coerce")
+    court_y = pd.to_numeric(data["court_y_ft"], errors="coerce")
+    valid_frames = (
+        np.isfinite(frame_indices)
+        & (frame_indices >= 0)
+        & (frame_indices == np.floor(frame_indices))
+    )
+    valid_sides = data["side"].isin(("near", "far"))
+    valid_rows = valid_frames & valid_sides
+    usable_coordinates = valid_rows & np.isfinite(court_x) & np.isfinite(court_y)
+    if not usable_coordinates.any():
+        st.error(
+            "Could not generate player heatmap: pose CSV has no usable court "
+            "coordinates."
+        )
+        return
+
+    positions = data.loc[valid_rows].copy()
+    positions["frame_index"] = frame_indices.loc[valid_rows].astype(int)
+    positions["court_x_ft"] = court_x.loc[valid_rows]
+    positions["court_y_ft"] = court_y.loc[valid_rows]
+    fps = _infer_pose_fps(data)
+
+    try:
+        cleaned_positions = clean_positions(
+            positions,
+            frame_step=frame_step,
+            fps=fps,
+        )
+        heatmap_data = build_heatmap(cleaned_positions)
+        heatmap_image = render_heatmap(
+            heatmap_data,
+            margin_x_ft=HEATMAP_MARGIN_X_FT,
+            margin_y_ft=HEATMAP_MARGIN_Y_FT,
+        )
+    except (TypeError, ValueError) as error:
+        st.error(f"Could not generate player heatmap: {error}")
+        return
+
+    st.subheader("Player heatmap")
+    st.image(heatmap_image, use_container_width=True)
+
+
 def _render_results(job_id: str, manifest: dict[str, object] | None) -> None:
     job_dir = JOBS_ROOT / job_id
     stages = manifest.get("stages") if manifest is not None else None
@@ -577,16 +750,26 @@ def _render_results(job_id: str, manifest: dict[str, object] | None) -> None:
         ("pose", "pose_detections.csv", "Pose detections"),
         ("strokes", "strokes.json", "Stroke events"),
     )
+    pose_data = None
+    pose_read_error = None
     for stage_name, filename, label in outputs:
         stage = stages.get(stage_name)
         path = job_dir / filename
         if not isinstance(stage, dict) or stage.get("status") != "completed":
             continue
+        if stage_name == "pose":
+            recorded_pose_path, _ = _pose_output_path(job_dir, manifest)
+            if recorded_pose_path is not None:
+                path = recorded_pose_path
         if not path.is_file():
             st.error(f"{label} output is missing: {filename}")
             continue
         st.subheader(label)
-        content = path.read_bytes()
+        try:
+            content = path.read_bytes()
+        except OSError as error:
+            st.error(f"Could not read {label.lower()} output: {error}")
+            continue
         st.download_button(
             f"Download {filename}",
             data=content,
@@ -602,10 +785,15 @@ def _render_results(job_id: str, manifest: dict[str, object] | None) -> None:
                 UnicodeDecodeError,
                 pd.errors.EmptyDataError,
                 pd.errors.ParserError,
+                ValueError,
             ) as error:
                 st.error(f"Could not read {label.lower()}: {error}")
+                if stage_name == "pose":
+                    pose_read_error = error
             else:
                 st.dataframe(data, use_container_width=True)
+                if stage_name == "pose":
+                    pose_data = data
         else:
             try:
                 events = json.loads(content.decode("utf-8"))
@@ -616,6 +804,10 @@ def _render_results(job_id: str, manifest: dict[str, object] | None) -> None:
                     st.dataframe(pd.DataFrame(events), use_container_width=True)
                 else:
                     st.info("No stroke events were detected.")
+
+    pose_stage = stages.get("pose")
+    if isinstance(pose_stage, dict) and pose_stage.get("status") == "completed":
+        _render_pose_heatmap(job_dir, manifest, pose_data, pose_read_error)
 
 
 def _render_worker_log(job_id: str) -> None:

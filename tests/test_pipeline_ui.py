@@ -325,3 +325,251 @@ def test_start_job_uses_hash_as_job_directory_before_worker_launch(
     assert launched["command"][launched["command"].index("--job-id") + 1] == expected_id
     assert launched["kwargs"]["stdout"] is not None
     assert launched["kwargs"]["stderr"] == pipeline_ui.subprocess.STDOUT
+
+
+def _heatmap_manifest(output="saved-poses.csv", step=4, pose_status="completed"):
+    return {
+        "configuration": {"parameters": {"pose": {"step": step}}},
+        "stages": {
+            "ball": {"status": "completed"},
+            "pose": {"status": pose_status, "output": output},
+            "strokes": {"status": "completed"},
+        },
+    }
+
+
+def _streamlit_spy(monkeypatch):
+    calls = []
+
+    def record(name):
+        return lambda *args, **kwargs: calls.append((name, args, kwargs))
+
+    monkeypatch.setattr(
+        pipeline_ui,
+        "st",
+        SimpleNamespace(
+            subheader=record("subheader"),
+            download_button=record("download"),
+            dataframe=record("dataframe"),
+            image=record("image"),
+            error=record("error"),
+            info=record("info"),
+        ),
+    )
+    return calls
+
+
+def test_completed_results_render_heatmap_after_existing_outputs_and_downloads(
+    tmp_path,
+    monkeypatch,
+):
+    job_id = "heatmap-success"
+    job_dir = tmp_path / job_id
+    job_dir.mkdir()
+    pose_data = (
+        "frame_index,time_sec,side,court_x_ft,court_y_ft\n"
+        "0,0.0,near,10,20\n"
+        "4,0.1,near,11,21\n"
+        "8,0.2,near,12,22\n"
+    )
+    (job_dir / "saved-poses.csv").write_text(pose_data, encoding="utf-8")
+    (job_dir / "pose_detections.csv").write_text(
+        "frame_index,side,court_x_ft,court_y_ft\n0,near,10,20\n",
+        encoding="utf-8",
+    )
+    (job_dir / "ball_detections.csv").write_text("frame_index\n0\n", encoding="utf-8")
+    (job_dir / "strokes.json").write_text("[]", encoding="utf-8")
+    monkeypatch.setattr(pipeline_ui, "JOBS_ROOT", tmp_path)
+    calls = _streamlit_spy(monkeypatch)
+    original_read_csv = pipeline_ui.pd.read_csv
+    read_paths = []
+
+    def track_read_csv(path, *args, **kwargs):
+        read_paths.append(path)
+        return original_read_csv(path, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline_ui.pd, "read_csv", track_read_csv)
+    clean_calls = []
+    monkeypatch.setattr(
+        pipeline_ui,
+        "clean_positions",
+        lambda data, **kwargs: clean_calls.append((data.copy(), kwargs)) or data,
+    )
+    monkeypatch.setattr(pipeline_ui, "build_heatmap", lambda *_args, **_kwargs: "map")
+    monkeypatch.setattr(
+        pipeline_ui,
+        "render_heatmap",
+        lambda heatmap, **kwargs: (heatmap, kwargs),
+    )
+    heatmap_inputs = []
+    render_heatmap_section = pipeline_ui._render_pose_heatmap
+
+    def capture_heatmap_input(job_dir, manifest, data, read_error=None):
+        heatmap_inputs.append(data)
+        render_heatmap_section(job_dir, manifest, data, read_error)
+
+    monkeypatch.setattr(pipeline_ui, "_render_pose_heatmap", capture_heatmap_input)
+
+    pipeline_ui._render_results(job_id, _heatmap_manifest())
+
+    assert clean_calls[0][1] == {"frame_step": 4, "fps": 40.0}
+    assert clean_calls[0][0]["frame_index"].tolist() == [0, 4, 8]
+    assert clean_calls[0][0]["court_x_ft"].tolist() == [10, 11, 12]
+    assert [call[0] for call in calls].count("download") == 3
+    assert [call[0] for call in calls].count("dataframe") == 2
+    pose_dataframe = [call[1][0] for call in calls if call[0] == "dataframe"][-1]
+    assert heatmap_inputs == [pose_dataframe]
+    assert read_paths.count(job_dir / "saved-poses.csv") == 1
+    assert calls[-2][0] == "subheader"
+    assert calls[-2][1] == ("Player heatmap",)
+    assert calls[-1][0] == "image"
+
+
+def test_heatmap_uses_fallback_fps_when_timestamps_are_unusable(
+    tmp_path,
+    monkeypatch,
+):
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    (job_dir / "saved-poses.csv").write_text(
+        "frame_index,side,court_x_ft,court_y_ft\n0,near,10,20\n4,near,11,21\n",
+        encoding="utf-8",
+    )
+    calls = _streamlit_spy(monkeypatch)
+    clean_calls = []
+    monkeypatch.setattr(
+        pipeline_ui,
+        "clean_positions",
+        lambda data, **kwargs: clean_calls.append(kwargs) or data,
+    )
+    monkeypatch.setattr(pipeline_ui, "build_heatmap", lambda *_args: "map")
+    monkeypatch.setattr(
+        pipeline_ui, "render_heatmap", lambda *_args, **_kwargs: "image"
+    )
+
+    pose_data = pipeline_ui.pd.read_csv(job_dir / "saved-poses.csv")
+    pipeline_ui._render_pose_heatmap(job_dir, _heatmap_manifest(), pose_data)
+
+    assert clean_calls == [{"frame_step": 4, "fps": 30.0}]
+    assert any(call[0] == "image" for call in calls)
+
+
+@pytest.mark.parametrize(
+    ("output", "contents", "step", "expected_message"),
+    [
+        ("missing.csv", None, 4, "pose CSV is missing"),
+        ("empty.csv", "", 4, "pose CSV is empty"),
+        ("bad.csv", "frame_index,side\n0,near\n", 4, "missing required columns"),
+        (
+            "no-coordinates.csv",
+            "frame_index,time_sec,side,court_x_ft,court_y_ft\n0,0,near,,\n",
+            4,
+            "no usable court coordinates",
+        ),
+        (
+            "valid.csv",
+            "frame_index,side,court_x_ft,court_y_ft\n0,near,10,20\n",
+            0,
+            "sampling step is missing or invalid",
+        ),
+    ],
+)
+def test_heatmap_failures_report_message_without_raising(
+    tmp_path,
+    monkeypatch,
+    output,
+    contents,
+    step,
+    expected_message,
+):
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    if contents is not None:
+        (job_dir / output).write_text(contents, encoding="utf-8")
+    calls = _streamlit_spy(monkeypatch)
+    manifest = _heatmap_manifest(output=output, step=step)
+    pose_data = None
+    read_error = None
+    if contents is not None:
+        try:
+            pose_data = pipeline_ui.pd.read_csv(job_dir / output)
+        except (
+            OSError,
+            UnicodeDecodeError,
+            pipeline_ui.pd.errors.EmptyDataError,
+            pipeline_ui.pd.errors.ParserError,
+            ValueError,
+        ) as error:
+            read_error = error
+
+    pipeline_ui._render_pose_heatmap(job_dir, manifest, pose_data, read_error)
+
+    errors = [call[1][0] for call in calls if call[0] == "error"]
+    assert any(expected_message in message for message in errors)
+    assert not any(call[0] == "image" for call in calls)
+
+
+def test_heatmap_is_not_attempted_when_pose_stage_is_incomplete(
+    tmp_path,
+    monkeypatch,
+):
+    calls = _streamlit_spy(monkeypatch)
+    monkeypatch.setattr(
+        pipeline_ui,
+        "clean_positions",
+        lambda *_args, **_kwargs: pytest.fail("heatmap should not be generated"),
+    )
+
+    pipeline_ui._render_pose_heatmap(
+        tmp_path,
+        _heatmap_manifest(pose_status="running"),
+        None,
+    )
+
+    assert calls == []
+
+
+def test_heatmap_rejects_pose_output_outside_job_directory(tmp_path, monkeypatch):
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    outside_pose = tmp_path / "outside.csv"
+    outside_pose.write_text(
+        "frame_index,side,court_x_ft,court_y_ft\n0,near,10,20\n",
+        encoding="utf-8",
+    )
+    calls = _streamlit_spy(monkeypatch)
+
+    pipeline_ui._render_pose_heatmap(
+        job_dir,
+        _heatmap_manifest(output=str(outside_pose)),
+        None,
+    )
+
+    errors = [call[1][0] for call in calls if call[0] == "error"]
+    assert any("pose output path is invalid" in message for message in errors)
+
+
+def test_unreadable_pose_output_does_not_block_other_downloads(tmp_path, monkeypatch):
+    job_id = "unreadable-pose"
+    job_dir = tmp_path / job_id
+    job_dir.mkdir()
+    (job_dir / "ball_detections.csv").write_text("frame_index\n0\n", encoding="utf-8")
+    (job_dir / "pose_detections.csv").write_bytes(b"\xff")
+    (job_dir / "strokes.json").write_text("[]", encoding="utf-8")
+    original_read_bytes = type(job_dir).read_bytes
+
+    def fail_pose_read(path):
+        if path.name == "pose_detections.csv":
+            raise OSError("permission denied")
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(pipeline_ui, "JOBS_ROOT", tmp_path)
+    monkeypatch.setattr(type(job_dir), "read_bytes", fail_pose_read)
+    calls = _streamlit_spy(monkeypatch)
+
+    pipeline_ui._render_results(job_id, _heatmap_manifest(output="pose_detections.csv"))
+
+    downloads = [call[1][0] for call in calls if call[0] == "download"]
+    errors = [call[1][0] for call in calls if call[0] == "error"]
+    assert downloads == ["Download ball_detections.csv", "Download strokes.json"]
+    assert any("Could not read pose detections output" in message for message in errors)
