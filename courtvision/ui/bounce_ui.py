@@ -10,9 +10,10 @@ import streamlit as st
 from courtvision.analysis import HEATMAP_MARGIN_X_FT, HEATMAP_MARGIN_Y_FT
 from courtvision.ball_tracking import (
     bounces_to_court,
-    clean_ball_track,
-    detect_bounces,
     estimate_speeds,
+)
+from courtvision.ball_tracking import (
+    prepare_bounce_data as _prepare_bounce_data,
 )
 from courtvision.calibration import court_to_diagram, draw_top_down_court
 
@@ -33,31 +34,6 @@ def _result_signature(upload, homography: np.ndarray) -> tuple[str, str, str]:
     matrix = np.asarray(homography, dtype=np.float64)
     homography_digest = hashlib.sha256(matrix.tobytes()).hexdigest()
     return upload.name, csv_digest, homography_digest
-
-
-def _prepare_bounce_data(
-    detections: pd.DataFrame,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    missing_columns = _REQUIRED_COLUMNS.difference(detections.columns)
-    if missing_columns:
-        raise ValueError(
-            "Ball detections CSV is missing required columns: "
-            + ", ".join(sorted(missing_columns))
-        )
-    frame_indices = pd.to_numeric(
-        detections["frame_index"],
-        errors="coerce",
-    ).to_numpy(dtype=float, na_value=np.nan)
-    times = pd.to_numeric(
-        detections["time_sec"],
-        errors="coerce",
-    ).to_numpy(dtype=float, na_value=np.nan)
-    valid_fps_rows = np.isfinite(frame_indices) & np.isfinite(times) & (times > 0)
-    fps_values = frame_indices[valid_fps_rows] / times[valid_fps_rows]
-    fps_values = fps_values[np.isfinite(fps_values) & (fps_values > 0)]
-    fps = float(np.median(fps_values)) if fps_values.size else 60.0
-    cleaned = clean_ball_track(detections, fps=fps)
-    return cleaned, detect_bounces(cleaned)
 
 
 def _detect_bounce_candidates(detections: pd.DataFrame) -> pd.DataFrame:

@@ -5,9 +5,87 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pandas as pd
+import pytest
 
+from courtvision import pipeline_overlay
 from courtvision.ui import pipeline_ui
 from scripts import run_pipeline_overlay
+
+
+@pytest.mark.parametrize(
+    "writer",
+    [
+        run_pipeline_overlay._write_json_atomic,
+        pipeline_ui._write_overlay_progress_atomic,
+    ],
+)
+@pytest.mark.parametrize("winerror", (5, 32, 33))
+def test_overlay_progress_writer_retries_transient_replace_errors(
+    tmp_path,
+    monkeypatch,
+    writer,
+    winerror,
+):
+    progress_path = tmp_path / "progress.json"
+    progress_path.write_text('{"status": "old"}', encoding="utf-8")
+    original_replace = run_pipeline_overlay.os.replace
+    replace_calls = []
+    delays = []
+
+    def replace_with_transient_errors(source, destination):
+        replace_calls.append((source, destination))
+        if len(replace_calls) < 3:
+            error = PermissionError("temporary sharing violation")
+            error.winerror = winerror
+            raise error
+        original_replace(source, destination)
+
+    monkeypatch.setattr(run_pipeline_overlay.os, "replace", replace_with_transient_errors)
+    monkeypatch.setattr(run_pipeline_overlay.time, "sleep", delays.append)
+
+    writer(progress_path, {"status": "updated"})
+
+    assert json.loads(progress_path.read_text(encoding="utf-8")) == {
+        "status": "updated"
+    }
+    assert len(replace_calls) == 3
+    assert delays == [0.025, 0.05]
+
+
+@pytest.mark.parametrize(
+    "writer",
+    [
+        run_pipeline_overlay._write_json_atomic,
+        pipeline_ui._write_overlay_progress_atomic,
+    ],
+)
+@pytest.mark.parametrize("winerror", (5, 32, 33))
+def test_overlay_progress_writer_propagates_exhausted_replace_errors(
+    tmp_path,
+    monkeypatch,
+    writer,
+    winerror,
+):
+    progress_path = tmp_path / "progress.json"
+    original = {"status": "old"}
+    progress_path.write_text(json.dumps(original), encoding="utf-8")
+    replace_calls = []
+
+    def always_denied(_source, _destination):
+        replace_calls.append(True)
+        error = PermissionError("access denied")
+        error.winerror = winerror
+        raise error
+
+    monkeypatch.setattr(run_pipeline_overlay.os, "replace", always_denied)
+    monkeypatch.setattr(run_pipeline_overlay.time, "sleep", lambda _delay: None)
+
+    with pytest.raises(PermissionError, match="access denied"):
+        writer(progress_path, {"status": "updated"})
+
+    assert len(replace_calls) == pipeline_overlay.OVERLAY_PROGRESS_REPLACE_ATTEMPTS
+    assert json.loads(progress_path.read_text(encoding="utf-8")) == original
+    assert list(tmp_path.glob(".*.tmp")) == []
 
 
 def _write_video(path: Path) -> None:

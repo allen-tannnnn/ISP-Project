@@ -32,16 +32,24 @@ with st.sidebar:
     st.caption("Tennis video analysis")
 
 st.title("CourtVision AI")
-st.caption("How to use: upload, calibrate, process, then explore results.")
+st.caption(
+    "Workflow: upload video, calibrate the court, click Process, then view results."
+)
 
 video_path = metadata = frame_index = frame_bgr = uploaded_clip = None
 homography = None
 
-setup_tab, calibrate_tab, process_tab, players_tab, ball_tab, developer_tools_tab = st.tabs(
-    ["Setup", "Calibrate", "Process", "Players", "Ball", "Developer tools"]
+upload_tab, calibrate_tab, process_tab, advanced_tab, developer_tools_tab = st.tabs(
+    [
+        "1. Upload video",
+        "2. Calibrate court",
+        "3. Process & results",
+        "Advanced analysis",
+        "Developer tools",
+    ]
 )
 
-with setup_tab:
+with upload_tab:
     video_path, metadata, frame_index, frame_bgr, uploaded_clip = (
         render_upload_and_scrubber()
     )
@@ -65,14 +73,16 @@ with process_tab:
         uploaded_clip.name if uploaded_clip is not None else None,
     )
 
-with players_tab:
+with advanced_tab:
+    st.caption(
+        "These tools run separately. Use Process for the one-button saved-job workflow."
+    )
     if homography is not None:
         render_analyze_clip(video_path, homography)
     else:
         st.info("Calibrate first")
     render_heatmap_section()
 
-with ball_tab:
     if frame_bgr is not None:
         render_ball_test(frame_bgr, frame_index)
     else:

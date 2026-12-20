@@ -20,14 +20,15 @@ import pandas as pd
 
 from courtvision.overlay import render_overlay
 from courtvision.pipeline import _job_input_path
+from courtvision.pipeline_overlay import (
+    OVERLAY_BUNDLE_FILES as _BUNDLE_FILES,
+)
+from courtvision.pipeline_overlay import (
+    overlay_output_path,
+    overlay_task_dir,
+    replace_overlay_progress,
+)
 from scripts.run_pipeline import _current_process_creation_time
-
-_BUNDLE_FILES = {
-    "ball_track": "ball-track.csv",
-    "bounces": "bounces.csv",
-    "pose": "pose.csv",
-    "strokes": "strokes.json",
-}
 
 
 def _utc_now() -> str:
@@ -61,7 +62,7 @@ def _write_json_atomic(path: Path, data: dict[str, object]) -> None:
             output_file.write("\n")
             output_file.flush()
             os.fsync(output_file.fileno())
-        os.replace(temporary_path, path)
+        replace_overlay_progress(temporary_path, path)
     finally:
         if temporary_path is not None and temporary_path.exists():
             temporary_path.unlink()
@@ -189,7 +190,7 @@ def run_job(job_id: str, jobs_root: Path, signature: str) -> int:
         raise ValueError("Overlay signature must be a SHA-256 hash.")
 
     job_dir = jobs_root / job_id
-    task_dir = job_dir / ".overlay_tasks" / signature[:32]
+    task_dir = overlay_task_dir(job_dir, signature)
     task_dir.mkdir(parents=True, exist_ok=True)
     progress_path = task_dir / "progress.json"
     heartbeat_path = task_dir / "heartbeat.json"
@@ -257,7 +258,7 @@ def run_job(job_id: str, jobs_root: Path, signature: str) -> int:
         )
         heartbeat_thread.start()
         try:
-            output_path = job_dir / f"annotated-overlay-{signature}.mp4"
+            output_path = overlay_output_path(job_dir, signature)
             if output_path.is_file() and _video_is_readable(output_path):
                 state.update(
                     status="completed",

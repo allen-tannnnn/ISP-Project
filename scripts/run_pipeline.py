@@ -1,19 +1,24 @@
-"""Run or resume a pipeline job in a separate process."""
+"""Run, resume, or render an overlay for a pipeline job in a separate process."""
 
 import argparse
 import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import traceback
 from datetime import UTC, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from courtvision import pipeline
+from courtvision import pipeline, pipeline_overlay
+
+OVERLAY_WORKER_PATH = Path(__file__).resolve().with_name("run_pipeline_overlay.py")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _utc_now() -> str:
@@ -143,6 +148,119 @@ def _safe_staging_dir(path: Path | None, jobs_root: Path) -> Path | None:
     return resolved_path
 
 
+def _run_overlay_worker(
+    job_id: str,
+    jobs_root: Path,
+    job_dir: Path,
+    progress_path: Path,
+    heartbeat_path: Path,
+    progress: dict[str, object],
+    worker_creation_time: int | None,
+) -> None:
+    progress.update(
+        status="running",
+        stage="overlay",
+        analysis_status="completed",
+        overlay_status="preparing",
+        overlay_phase="preparing",
+        message="Preparing annotated-video inputs.",
+        updated_at=_utc_now(),
+        error=None,
+        failure_stage=None,
+    )
+    _write_progress(progress_path, progress)
+
+    _write_heartbeat(heartbeat_path, worker_creation_time)
+    signature, task_dir = pipeline_overlay.prepare_overlay_task(job_id, jobs_root)
+    _write_heartbeat(heartbeat_path, worker_creation_time)
+    task_progress_path = task_dir / "progress.json"
+    command = [
+        sys.executable,
+        str(OVERLAY_WORKER_PATH),
+        "--job-id",
+        job_id,
+        "--signature",
+        signature,
+        "--jobs-root",
+        str(jobs_root),
+    ]
+
+    with (job_dir / "worker.log").open("ab") as log_file:
+        process = subprocess.Popen(
+            command,
+            cwd=PROJECT_ROOT,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            creationflags=(
+                subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            ),
+        )
+
+    progress.update(
+        overlay_status="starting",
+        overlay_signature=signature,
+        overlay_worker_pid=process.pid,
+        message="Starting annotated-video rendering.",
+        updated_at=_utc_now(),
+    )
+    _write_progress(progress_path, progress)
+
+    while True:
+        task_progress = _read_progress(task_progress_path)
+        task_status = task_progress.get("status")
+        if task_status in ("starting", "running", "stalled", "completed", "failed"):
+            progress["overlay_status"] = task_status
+        else:
+            progress["overlay_status"] = "starting"
+        progress.update(
+            status="running",
+            stage="overlay",
+            analysis_status="completed",
+            overlay_phase=task_progress.get("phase", "starting"),
+            overlay_done=task_progress.get("done", 0),
+            overlay_total=task_progress.get("total", 0),
+            done=task_progress.get("done", 0),
+            total=task_progress.get("total", 0),
+            message=task_progress.get(
+                "message",
+                "Annotated-video rendering is starting.",
+            ),
+            updated_at=_utc_now(),
+        )
+        _write_heartbeat(heartbeat_path, worker_creation_time)
+        _write_progress(progress_path, progress)
+
+        return_code = process.poll()
+        if return_code is not None:
+            break
+        time.sleep(0.5)
+
+    task_progress = _read_progress(task_progress_path)
+    if return_code != 0 or task_progress.get("status") != "completed":
+        error = task_progress.get("error")
+        if isinstance(error, dict):
+            message = error.get("message", "Overlay worker did not complete.")
+        elif return_code == 2:
+            message = "Another overlay worker already owns this task."
+        else:
+            message = "Overlay worker did not produce a completed result."
+        raise RuntimeError(str(message))
+
+    progress.update(
+        status="running",
+        stage="overlay",
+        analysis_status="completed",
+        overlay_status="completed",
+        overlay_phase="complete",
+        overlay_done=1,
+        overlay_total=1,
+        message="Annotated-video rendering completed.",
+        updated_at=_utc_now(),
+        error=None,
+    )
+    _write_progress(progress_path, progress)
+
+
 def run_job(
     mode: str,
     job_id: str,
@@ -204,6 +322,13 @@ def run_job(
 
     try:
         _write_heartbeat(heartbeat_path, worker_creation_time)
+        if mode in ("run", "resume"):
+            progress.update(
+                analysis_status="running",
+                overlay_status="pending",
+                failure_stage=None,
+            )
+            _write_progress(progress_path, progress)
         if mode == "run":
             if video_path is None or calibration_path is None:
                 raise ValueError("Run mode requires video and calibration paths.")
@@ -242,8 +367,47 @@ def run_job(
                     jobs_root,
                     progress_callback=report_progress,
                 )
+        elif mode == "overlay":
+            progress.update(
+                analysis_status="completed",
+                overlay_status="preparing",
+                failure_stage=None,
+            )
+            _write_progress(progress_path, progress)
+            _run_overlay_worker(
+                job_id,
+                jobs_root,
+                job_dir,
+                progress_path,
+                heartbeat_path,
+                progress,
+                worker_creation_time,
+            )
+            result = {"job_id": job_id}
         else:
             raise ValueError(f"Unsupported worker mode: {mode}")
+
+        if mode in ("run", "resume"):
+            progress = _read_progress(progress_path) or progress
+            progress.update(
+                status="running",
+                stage="overlay",
+                analysis_status="completed",
+                overlay_status="preparing",
+                failure_stage=None,
+                message="Analysis completed. Preparing annotated-video rendering.",
+                updated_at=_utc_now(),
+            )
+            _write_progress(progress_path, progress)
+            _run_overlay_worker(
+                job_id,
+                jobs_root,
+                job_dir,
+                progress_path,
+                heartbeat_path,
+                progress,
+                worker_creation_time,
+            )
     except pipeline.JobAlreadyRunningError as error:
         print(f"Job is already running: {error}", file=sys.stderr)
         return 2
@@ -257,11 +421,26 @@ def run_job(
         AttributeError,
     ) as error:
         progress = _read_progress(progress_path) or progress
+        overlay_failed = progress.get("stage") == "overlay" or progress.get(
+            "overlay_status"
+        ) in ("preparing", "starting", "running", "stalled", "failed")
         progress.update(
             status="failed",
             worker_pid=os.getpid(),
             worker_creation_time=worker_creation_time,
-            message="Processing failed.",
+            analysis_status=(
+                "completed" if overlay_failed else "failed"
+            ),
+            overlay_status="failed" if overlay_failed else progress.get(
+                "overlay_status",
+                "pending",
+            ),
+            failure_stage="overlay" if overlay_failed else "analysis",
+            message=(
+                "Overlay rendering failed."
+                if overlay_failed
+                else "Processing failed."
+            ),
             updated_at=_utc_now(),
             finished_at=_utc_now(),
             error={"type": type(error).__name__, "message": str(error)},
@@ -275,10 +454,13 @@ def run_job(
             status="completed",
             worker_pid=os.getpid(),
             worker_creation_time=worker_creation_time,
+            analysis_status="completed",
+            overlay_status="completed",
+            failure_stage=None,
             stage=None,
             done=1,
             total=1,
-            message="All processing stages completed.",
+            message="Analysis and overlay processing completed.",
             updated_at=_utc_now(),
             finished_at=_utc_now(),
             error=None,
@@ -297,7 +479,7 @@ def run_job(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("run", "resume"))
+    parser.add_argument("mode", choices=("run", "resume", "overlay"))
     parser.add_argument("--job-id", required=True)
     parser.add_argument("--jobs-root", type=Path, default=Path("data/jobs"))
     parser.add_argument("--video", type=Path)

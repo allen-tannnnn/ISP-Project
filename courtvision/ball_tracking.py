@@ -477,6 +477,39 @@ def detect_bounces(
     return pd.DataFrame(bounces, columns=_BOUNCE_COLUMNS)
 
 
+def prepare_bounce_data(
+    detections: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Clean ball detections and detect bounce candidates using clip timing."""
+    required_columns = {
+        "frame_index",
+        "time_sec",
+        "detected",
+        "center_x_px",
+        "center_y_px",
+    }
+    missing_columns = required_columns.difference(detections.columns)
+    if missing_columns:
+        raise ValueError(
+            "Ball detections CSV is missing required columns: "
+            + ", ".join(sorted(missing_columns))
+        )
+    frame_indices = pd.to_numeric(
+        detections["frame_index"],
+        errors="coerce",
+    ).to_numpy(dtype=float, na_value=np.nan)
+    times = pd.to_numeric(
+        detections["time_sec"],
+        errors="coerce",
+    ).to_numpy(dtype=float, na_value=np.nan)
+    valid_fps_rows = np.isfinite(frame_indices) & np.isfinite(times) & (times > 0)
+    fps_values = frame_indices[valid_fps_rows] / times[valid_fps_rows]
+    fps_values = fps_values[np.isfinite(fps_values) & (fps_values > 0)]
+    fps = float(np.median(fps_values)) if fps_values.size else 60.0
+    cleaned = clean_ball_track(detections, fps=fps)
+    return cleaned, detect_bounces(cleaned)
+
+
 def _hit_empty_frame() -> pd.DataFrame:
     return pd.DataFrame(columns=_HIT_COLUMNS)
 

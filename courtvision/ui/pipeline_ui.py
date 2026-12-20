@@ -26,15 +26,37 @@ from courtvision.analysis import (
     clean_positions,
     render_heatmap,
 )
-from courtvision.ball_tracking import bounces_to_court
 from courtvision.calibration import (
-    calibration_from_dict,
     calibration_to_dict,
     get_reference_points,
 )
 from courtvision.pipeline import JobAlreadyRunningError
+from courtvision.pipeline_overlay import (
+    OVERLAY_RENDER_SETTINGS as _OVERLAY_RENDER_SETTINGS,
+)
+from courtvision.pipeline_overlay import (
+    OVERLAY_TASK_VERSION as _OVERLAY_TASK_VERSION,
+)
+from courtvision.pipeline_overlay import (
+    load_job_homography as _load_job_homography,
+)
+from courtvision.pipeline_overlay import (
+    overlay_output_path as _overlay_output_path,
+)
+from courtvision.pipeline_overlay import (
+    overlay_task_dir as _overlay_task_dir,
+)
+from courtvision.pipeline_overlay import (
+    pipeline_overlay_signature,
+    prepare_bounce_map,
+)
+from courtvision.pipeline_overlay import (
+    replace_overlay_progress as _replace_overlay_progress,
+)
+from courtvision.pipeline_overlay import (
+    write_overlay_bundle as _write_overlay_bundle,
+)
 from courtvision.ui.bounce_ui import (
-    _prepare_bounce_data,
     _render_bounce_results,
 )
 
@@ -45,16 +67,7 @@ OVERLAY_WORKER_PATH = PROJECT_ROOT / "scripts" / "run_pipeline_overlay.py"
 _PROGRESS_NAME = "progress.json"
 _LOG_NAME = "worker.log"
 _HEARTBEAT_NAME = "worker.heartbeat"
-_OVERLAY_TASKS_DIR = ".overlay_tasks"
 _OVERLAY_LAUNCH_STALE_SECONDS = 60
-_OVERLAY_RENDER_SETTINGS = {
-    "max_height": 720,
-    "trail_s": 0.3,
-    "bounce_hold_s": 1.0,
-    "max_duration_s": None,
-    "ffmpeg_timeout_s": None,
-}
-_OVERLAY_TASK_VERSION = 1
 _HEARTBEAT_STALE_SECONDS = 30 * 60
 _PIPELINE_BOUNCE_CACHE_KEY = "pipeline_bounce_map_cache"
 _ACTIVE_WORKERS: dict[str, subprocess.Popen] = {}
@@ -85,6 +98,19 @@ def _hash_file(path: Path) -> str:
 
 
 def _write_json_atomic(path: Path, data: dict[str, object]) -> None:
+    _write_json_atomic_with_replace(path, data, retry_overlay_progress=False)
+
+
+def _write_overlay_progress_atomic(path: Path, data: dict[str, object]) -> None:
+    _write_json_atomic_with_replace(path, data, retry_overlay_progress=True)
+
+
+def _write_json_atomic_with_replace(
+    path: Path,
+    data: dict[str, object],
+    *,
+    retry_overlay_progress: bool,
+) -> None:
     temporary_path = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -100,7 +126,10 @@ def _write_json_atomic(path: Path, data: dict[str, object]) -> None:
             output_file.write("\n")
             output_file.flush()
             os.fsync(output_file.fileno())
-        os.replace(temporary_path, path)
+        if retry_overlay_progress:
+            _replace_overlay_progress(temporary_path, path)
+        else:
+            os.replace(temporary_path, path)
     finally:
         if temporary_path is not None and temporary_path.exists():
             temporary_path.unlink()
@@ -369,19 +398,64 @@ def _load_job_state(job_id: str) -> tuple[dict[str, object], dict[str, object] |
 def _job_ids() -> list[str]:
     if not JOBS_ROOT.is_dir():
         return []
-    return sorted(
-        (
-            directory.name
-            for directory in JOBS_ROOT.iterdir()
-            if directory.is_dir()
-            and not directory.name.startswith(".")
-            and (
-                (directory / _PROGRESS_NAME).is_file()
-                or (directory / "manifest.json").is_file()
-            )
-        ),
-        reverse=True,
-    )
+    jobs = []
+    for directory in JOBS_ROOT.iterdir():
+        if not directory.is_dir() or directory.name.startswith("."):
+            continue
+        progress_path = directory / _PROGRESS_NAME
+        manifest_path = directory / "manifest.json"
+        try:
+            progress = _read_json(progress_path)
+            manifest = _read_json(manifest_path)
+        except (OSError, TypeError, ValueError):
+            continue
+
+        valid_progress = progress is not None and (
+            isinstance(progress.get("job_id"), str)
+            or isinstance(progress.get("status"), str)
+        )
+        valid_manifest = (
+            manifest is not None
+            and isinstance(manifest.get("inputs"), dict)
+            and isinstance(manifest.get("stages"), dict)
+        )
+        if not valid_progress and not valid_manifest:
+            continue
+
+        timestamps = []
+        for state in (progress, manifest):
+            value = state.get("updated_at") if state is not None else None
+            if not isinstance(value, str):
+                continue
+            try:
+                updated_at = datetime.fromisoformat(value)
+            except ValueError:
+                continue
+            if updated_at.tzinfo is None:
+                updated_at = updated_at.replace(tzinfo=UTC)
+            timestamps.append(updated_at.timestamp())
+
+        if timestamps:
+            updated_timestamp = max(timestamps)
+        else:
+            try:
+                updated_timestamp = max(
+                    path.stat().st_mtime
+                    for path in (progress_path, manifest_path)
+                    if path.is_file()
+                )
+            except (OSError, ValueError):
+                continue
+        jobs.append((updated_timestamp, directory.name))
+
+    return [
+        job_id
+        for _updated_timestamp, job_id in sorted(
+            jobs,
+            key=lambda job: (job[0], job[1]),
+            reverse=True,
+        )
+    ]
 
 
 def _job_label(job_id: str) -> str:
@@ -423,6 +497,20 @@ def _launch_worker(
             old_progress,
         ):
             raise JobAlreadyRunningError(f"Job is already running: {job_id}")
+        if mode == "overlay":
+            signature = old_progress.get("overlay_signature")
+            if isinstance(signature, str):
+                task_dir = _overlay_task_dir(job_dir, signature)
+                task_progress = _read_json(task_dir / _PROGRESS_NAME) or {}
+                lock_state = _recover_stale_overlay_worker_lock(
+                    task_dir,
+                    task_progress,
+                )
+                if lock_state is not _ProcessState.DEAD:
+                    raise JobAlreadyRunningError(
+                        "The previous overlay worker is active or its lock "
+                        "owner cannot be verified."
+                    )
         started_at = _utc_now()
         progress = {
             **old_progress,
@@ -439,6 +527,12 @@ def _launch_worker(
             "worker_creation_time": None,
             "error": None,
         }
+        if mode == "overlay":
+            progress.update(
+                analysis_status="completed",
+                overlay_status="preparing",
+                failure_stage=None,
+            )
         if staging_dir is not None:
             progress["staging_dir"] = str(staging_dir)
         progress.pop("finished_at", None)
@@ -790,53 +884,6 @@ def _render_pose_heatmap(
     st.image(heatmap_image, use_container_width=True)
 
 
-def _load_job_homography(
-    job_dir: Path,
-    manifest: dict[str, object],
-) -> tuple[np.ndarray, str]:
-    inputs = manifest.get("inputs")
-    calibration_name = (
-        inputs.get("calibration_file") if isinstance(inputs, dict) else None
-    )
-    expected_sha256 = (
-        inputs.get("calibration_sha256") if isinstance(inputs, dict) else None
-    )
-    if (
-        not isinstance(calibration_name, str)
-        or not calibration_name
-        or Path(calibration_name).name != calibration_name
-        or calibration_name in (".", "..")
-    ):
-        raise ValueError("Job manifest has no valid saved calibration filename.")
-    if not isinstance(expected_sha256, str) or not expected_sha256:
-        raise ValueError("Job manifest has no saved calibration SHA-256.")
-
-    calibration_path = job_dir / calibration_name
-    if calibration_path.is_symlink():
-        raise ValueError("Saved calibration must be a regular job file.")
-    try:
-        calibration_path = calibration_path.resolve()
-        calibration_path.relative_to(job_dir.resolve())
-    except (OSError, ValueError) as error:
-        raise ValueError(
-            "Saved calibration path is outside the job directory."
-        ) from error
-
-    try:
-        contents = calibration_path.read_bytes()
-        actual_sha256 = hashlib.sha256(contents).hexdigest()
-        calibration_data = json.loads(contents.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ValueError(f"Could not read saved job calibration: {error}") from error
-    if actual_sha256 != expected_sha256:
-        raise ValueError("Saved job calibration SHA-256 does not match the manifest.")
-    try:
-        homography = calibration_from_dict(calibration_data)["H"]
-    except (TypeError, ValueError) as error:
-        raise ValueError(f"Saved job calibration is invalid: {error}") from error
-    return homography, actual_sha256
-
-
 def _render_pipeline_bounce_map(
     job_id: str,
     job_dir: Path,
@@ -887,9 +934,8 @@ def _render_pipeline_bounce_map(
         ball_track = cache["ball_track"]
     else:
         try:
-            ball_track, candidates = _prepare_bounce_data(ball_data)
-            bounces = bounces_to_court(
-                candidates,
+            ball_track, bounces = prepare_bounce_map(
+                ball_data,
                 homography,
                 court_type=court_type,
                 band_ft=band_ft,
@@ -918,144 +964,13 @@ def _pipeline_overlay_signature(
     manifest: dict[str, object],
     calibration_sha256: str,
 ) -> tuple[str, dict[str, str], dict[str, object]]:
-    inputs = manifest.get("inputs")
-    stages = manifest.get("stages")
-    if not isinstance(inputs, dict) or not isinstance(stages, dict):
-        raise TypeError("Pipeline manifest inputs and stages must be objects.")
-
-    components = {
-        "video_sha256": inputs.get("video_sha256"),
-        "calibration_sha256": calibration_sha256,
-    }
-    for stage_name in ("ball", "pose", "strokes"):
-        stage = stages.get(stage_name)
-        if not isinstance(stage, dict) or stage.get("status") != "completed":
-            raise ValueError(f"The {stage_name} pipeline stage is not completed.")
-        components[f"{stage_name}_sha256"] = stage.get("output_sha256")
-    if components["video_sha256"] != job_id or any(
-        not isinstance(value, str) or not value for value in components.values()
-    ):
-        raise ValueError("Pipeline manifest is missing a valid input or output hash.")
-
-    signature_data: dict[str, object] = {
-        "task_version": _OVERLAY_TASK_VERSION,
-        "job_id": job_id,
-        "components": components,
-        "mapping": {"court_type": "singles", "band_ft": 1.0},
-        "rendering": _OVERLAY_RENDER_SETTINGS,
-    }
-    encoded = json.dumps(
-        signature_data,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest(), components, signature_data
-
-
-def _write_overlay_bundle(
-    task_dir: Path,
-    job_id: str,
-    signature: str,
-    components: dict[str, str],
-    signature_payload: dict[str, object],
-    ball_track: pd.DataFrame,
-    bounces: pd.DataFrame,
-    pose: pd.DataFrame,
-    strokes: list[dict[str, object]],
-) -> None:
-    task_dir.mkdir(parents=True, exist_ok=True)
-    bundle_path = task_dir / "bundle.json"
-    if bundle_path.is_file():
-        try:
-            bundle = _read_json(bundle_path)
-        except (OSError, TypeError, ValueError):
-            bundle = None
-        bundle_hashes = bundle.get("file_sha256") if bundle is not None else None
-        bundle_valid = isinstance(bundle_hashes, dict) and all(
-            (task_dir / filename).is_file()
-            and bundle_hashes.get(key) == _hash_file(task_dir / filename)
-            for key, filename in (
-                ("ball_track", "ball-track.csv"),
-                ("bounces", "bounces.csv"),
-                ("pose", "pose.csv"),
-                ("strokes", "strokes.json"),
-            )
-        )
-        if (
-            bundle is not None
-            and bundle.get("signature") == signature
-            and bundle.get("job_id") == job_id
-            and bundle.get("components") == components
-            and bundle.get("signature_payload") == signature_payload
-            and bundle_valid
-        ):
-            return
-
-    frames = {
-        "ball_track": ball_track,
-        "bounces": bounces,
-        "pose": pose,
-    }
-    file_hashes = {}
-    for key, data in frames.items():
-        path = task_dir / f"{key.replace('_', '-')}.csv"
-        temporary_path = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                newline="",
-                dir=task_dir,
-                prefix=".overlay-input-",
-                suffix=".tmp",
-                delete=False,
-            ) as output_file:
-                temporary_path = Path(output_file.name)
-                data.to_csv(output_file, index=False)
-                output_file.flush()
-                os.fsync(output_file.fileno())
-            os.replace(temporary_path, path)
-        finally:
-            if temporary_path is not None and temporary_path.exists():
-                temporary_path.unlink()
-        file_hashes[key] = _hash_file(path)
-
-    strokes_path = task_dir / "strokes.json"
-    temporary_path = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=task_dir,
-            prefix=".overlay-input-",
-            suffix=".tmp",
-            delete=False,
-        ) as output_file:
-            temporary_path = Path(output_file.name)
-            json.dump(strokes, output_file)
-            output_file.write("\n")
-            output_file.flush()
-            os.fsync(output_file.fileno())
-        os.replace(temporary_path, strokes_path)
-    finally:
-        if temporary_path is not None and temporary_path.exists():
-            temporary_path.unlink()
-    file_hashes["strokes"] = _hash_file(strokes_path)
-
-    _write_json_atomic(
-        bundle_path,
-        {
-            "job_id": job_id,
-            "signature": signature,
-            "components": components,
-            "signature_payload": signature_payload,
-            "file_sha256": file_hashes,
-        },
+    return pipeline_overlay_signature(
+        job_id,
+        manifest,
+        calibration_sha256,
+        rendering_settings=_OVERLAY_RENDER_SETTINGS,
+        task_version=_OVERLAY_TASK_VERSION,
     )
-
-
-def _overlay_task_dir(job_dir: Path, signature: str) -> Path:
-    return job_dir / _OVERLAY_TASKS_DIR / signature[:32]
 
 
 def _overlay_worker_state(
@@ -1216,7 +1131,6 @@ def _load_overlay_task(
                 ),
                 recovery_state=_ProcessState.UNKNOWN.value,
             )
-            _write_json_atomic(progress_path, progress)
             return progress
         updated_at = progress.get("updated_at")
         try:
@@ -1243,7 +1157,7 @@ def _load_overlay_task(
             },
             updated_at=_utc_now(),
         )
-        _write_json_atomic(progress_path, progress)
+        _write_overlay_progress_atomic(progress_path, progress)
         return progress
     if status not in ("running", "stalled"):
         return progress
@@ -1266,7 +1180,6 @@ def _load_overlay_task(
                 ),
                 recovery_state=lock_state.value,
             )
-            _write_json_atomic(progress_path, progress)
             return progress
         progress.update(
             status="failed",
@@ -1278,7 +1191,7 @@ def _load_overlay_task(
             },
             updated_at=_utc_now(),
         )
-        _write_json_atomic(progress_path, progress)
+        _write_overlay_progress_atomic(progress_path, progress)
     elif worker_state is _ProcessState.UNKNOWN:
         progress.update(
             status="stalled",
@@ -1288,19 +1201,16 @@ def _load_overlay_task(
             ),
             recovery_state=_ProcessState.UNKNOWN.value,
         )
-        _write_json_atomic(progress_path, progress)
     elif _overlay_worker_is_stale(task_dir, progress):
         progress.update(
             status="stalled",
             message="Overlay worker is alive but has not reported progress recently.",
         )
-        _write_json_atomic(progress_path, progress)
     elif progress.get("status") == "stalled":
         progress.update(
             status="running",
             message="Overlay worker is reporting progress again.",
         )
-        _write_json_atomic(progress_path, progress)
     return progress
 
 
@@ -1369,39 +1279,11 @@ def _launch_overlay_worker(
                         creation_time = heartbeat.get("worker_creation_time")
                 worker_state = _pid_state(worker_pid, creation_time)
                 if worker_state is not _ProcessState.DEAD:
-                    if worker_state is _ProcessState.UNKNOWN:
-                        progress.update(
-                            status="stalled",
-                            phase="starting",
-                            message=(
-                                "The previous worker may still be running, but "
-                                "its identity cannot be verified. Retry is disabled."
-                            ),
-                            recovery_state=worker_state.value,
-                            updated_at=_utc_now(),
-                        )
-                        _write_json_atomic(progress_path, progress)
                     raise JobAlreadyRunningError(
                         "The previous overlay worker is active or cannot be verified."
                     )
             lock_state = _recover_stale_overlay_worker_lock(task_dir, progress)
             if lock_state is not _ProcessState.DEAD:
-                message = (
-                    "The existing worker is still active; retry is disabled."
-                    if lock_state is _ProcessState.ALIVE
-                    else (
-                        "The existing worker lock cannot be verified safely. "
-                        "Retry is disabled until its owner is confirmed dead."
-                    )
-                )
-                progress.update(
-                    status="stalled",
-                    phase="starting",
-                    message=message,
-                    recovery_state=lock_state.value,
-                    updated_at=_utc_now(),
-                )
-                _write_json_atomic(progress_path, progress)
                 raise JobAlreadyRunningError(
                     "An overlay worker is active or its lock owner cannot be verified."
                 )
@@ -1420,7 +1302,7 @@ def _launch_overlay_worker(
                 updated_at=_utc_now(),
                 error=None,
             )
-            _write_json_atomic(progress_path, progress)
+            _write_overlay_progress_atomic(progress_path, progress)
             log_file = (task_dir / "worker.log").open("ab")
             command = [
                 sys.executable,
@@ -1457,7 +1339,7 @@ def _launch_overlay_worker(
                 ),
                 updated_at=_utc_now(),
             )
-            _write_json_atomic(progress_path, progress)
+            _write_overlay_progress_atomic(progress_path, progress)
     except OSError as error:
         progress_path = task_dir / "progress.json"
         progress = _read_json(progress_path) or {}
@@ -1468,7 +1350,7 @@ def _launch_overlay_worker(
             error={"type": type(error).__name__, "message": str(error)},
             updated_at=_utc_now(),
         )
-        _write_json_atomic(progress_path, progress)
+        _write_overlay_progress_atomic(progress_path, progress)
         raise
     finally:
         os.close(descriptor)
@@ -1517,8 +1399,13 @@ def _render_pipeline_overlay(
         return
 
     task_dir = _overlay_task_dir(job_dir, signature)
-    output_path = job_dir / f"annotated-overlay-{signature}.mp4"
+    output_path = _overlay_output_path(job_dir, signature)
     progress = _load_overlay_task(job_id, signature, task_dir)
+    job_progress = _read_json(job_dir / _PROGRESS_NAME) or {}
+    managed_job = (
+        job_progress.get("analysis_status") == "completed"
+        and "overlay_status" in job_progress
+    )
 
     def prepare_bundle() -> None:
         _write_overlay_bundle(
@@ -1534,6 +1421,16 @@ def _render_pipeline_overlay(
         )
 
     if progress is None:
+        if managed_job:
+            st.info(
+                str(
+                    job_progress.get(
+                        "message",
+                        "The background worker is preparing annotated-video rendering.",
+                    )
+                )
+            )
+            return
         try:
             _launch_overlay_worker(
                 job_id,
@@ -1567,7 +1464,7 @@ def _render_pipeline_overlay(
                 },
                 updated_at=_utc_now(),
             )
-            _write_json_atomic(task_dir / "progress.json", progress)
+            _write_overlay_progress_atomic(task_dir / "progress.json", progress)
             status = "failed"
     if status in ("running", "stalled", "starting"):
         phase = progress.get("phase", "starting")
@@ -1593,6 +1490,16 @@ def _render_pipeline_overlay(
             st.error(
                 f"Overlay rendering failed: {error.get('message', 'Unknown error.')}"
             )
+        if managed_job:
+            if job_progress.get("status") != "failed" and st.button(
+                "Retry overlay rendering",
+                key=f"pipeline_overlay_retry_{job_id}",
+            ):
+                try:
+                    _launch_worker(job_id, "overlay")
+                except (OSError, TypeError, ValueError, JobAlreadyRunningError) as error:
+                    st.error(f"Could not retry overlay rendering: {error}")
+            return
         worker_alive = _overlay_worker_is_alive(
             job_id,
             signature,
@@ -1795,6 +1702,12 @@ def _render_job_status(job_id: str) -> None:
     if isinstance(stage, str) and stage != "starting":
         st.write(f"**Stage:** {stage}")
     st.write(f"**Status:** {status}")
+    analysis_status = progress.get("analysis_status")
+    if isinstance(analysis_status, str):
+        st.write(f"**Analysis:** {analysis_status}")
+    overlay_status = progress.get("overlay_status")
+    if isinstance(overlay_status, str):
+        st.write(f"**Annotated video:** {overlay_status}")
     message = progress.get("message")
     if isinstance(message, str) and message:
         st.caption(message)
@@ -1838,12 +1751,24 @@ def _render_job_status(job_id: str) -> None:
                 f"{error.get('type', 'ProcessingError')}: "
                 f"{error.get('message', 'Processing failed.')}"
             )
-        if st.button("Resume", key=f"pipeline_resume_{job_id}"):
+        if progress.get("failure_stage") == "overlay":
+            if st.button(
+                "Retry overlay rendering",
+                key=f"pipeline_overlay_job_retry_{job_id}",
+            ):
+                try:
+                    _launch_worker(job_id, "overlay")
+                except (OSError, ValueError, JobAlreadyRunningError) as error:
+                    st.error(f"Could not retry overlay rendering: {error}")
+        elif st.button("Resume", key=f"pipeline_resume_{job_id}"):
             try:
                 _resume_job(job_id)
             except (OSError, ValueError, JobAlreadyRunningError) as error:
                 st.error(f"Could not resume job: {error}")
-    elif status == "completed":
+    if status == "completed" or (
+        progress.get("analysis_status") == "completed"
+        and status in ("failed", "interrupted", "stalled")
+    ):
         _render_results(job_id, manifest)
 
     _render_worker_log(job_id)
@@ -1857,7 +1782,9 @@ def render_pipeline_ui(
 ) -> None:
     """Render the integrated pipeline action and saved-job status."""
     st.subheader("Process video")
-    st.caption("Runs ball detection, pose extraction, and stroke extraction.")
+    st.caption(
+        "Runs ball detection, pose extraction, stroke extraction, and annotated-video rendering."
+    )
     can_process = (
         video_path is not None and homography is not None and metadata is not None
     )
@@ -1869,11 +1796,17 @@ def render_pipeline_ui(
         else:
             st.session_state["pipeline_job_selection"] = job_id
 
-    jobs = _job_ids()
+    try:
+        jobs = _job_ids()
+    except OSError as error:
+        st.error(f"Could not discover saved jobs: {error}")
+        return
     if not jobs:
         st.info("No saved processing jobs yet.")
         return
 
+    if st.session_state.get("pipeline_job_selection") not in jobs:
+        st.session_state["pipeline_job_selection"] = jobs[0]
     selected_job = st.selectbox(
         "Saved jobs",
         options=jobs,
