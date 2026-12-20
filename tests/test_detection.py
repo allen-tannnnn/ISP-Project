@@ -9,6 +9,7 @@ from courtvision.detection import (
     classify_detections,
     classify_pose_players,
     filter_on_court,
+    process_pose_video,
     process_video,
     select_players,
     select_pose_players,
@@ -390,4 +391,94 @@ def test_process_video_samples_frames_reports_progress_and_releases_capture(
     assert result["frame_index"].tolist() == [0, 0, 2, 2, 4, 4]
     assert result["side"].tolist() == ["near", "far"] * 3
     assert progress == [(1, 3), (2, 3), (3, 3)]
+    assert capture.released
+
+
+def test_process_pose_video_uses_ankles_and_bbox_fallback_with_heatmap_columns(
+    monkeypatch,
+):
+    from courtvision import detection
+
+    class Capture:
+        released = False
+
+        def release(self):
+            self.released = True
+
+    class Detector:
+        def detect_poses(self, _frame):
+            return [
+                {
+                    "bbox": (275.0, 390.0, 285.0, 400.0),
+                    "confidence": 0.9,
+                    "keypoints": {
+                        "left_ankle": (270.0, 550.0, 0.3),
+                        "right_ankle": (290.0, 550.0, 0.8),
+                    },
+                },
+                {
+                    "bbox": (275.0, 390.0, 285.0, 400.0),
+                    "confidence": 0.8,
+                    "keypoints": {
+                        "left_ankle": (270.0, 550.0, 0.29),
+                        "right_ankle": (290.0, 550.0, 0.9),
+                    },
+                },
+            ]
+
+    capture = Capture()
+    metadata = VideoMeta(
+        fps=10.0,
+        frame_count=5,
+        width=1,
+        height=1,
+        duration_sec=0.5,
+    )
+
+    monkeypatch.setattr(
+        detection,
+        "open_video",
+        lambda _path: (capture, metadata),
+    )
+    monkeypatch.setattr(
+        detection,
+        "iter_frames",
+        lambda _capture, skip_n: iter(
+            (frame_index, np.zeros((1, 1, 3), dtype=np.uint8))
+            for frame_index in range(0, 5, skip_n)
+        ),
+    )
+
+    result = process_pose_video(
+        "clip.mp4",
+        HOMOGRAPHY,
+        Detector(),
+        step=2,
+        max_per_side=2,
+    )
+
+    assert list(result.columns) == [
+        "frame_index",
+        "time_sec",
+        "side",
+        "confidence",
+        "foot_x_px",
+        "foot_y_px",
+        "court_x_ft",
+        "court_y_ft",
+    ]
+    assert result["frame_index"].tolist() == [0, 0, 2, 2, 4, 4]
+    np.testing.assert_allclose(result["foot_x_px"], [280.0] * 6)
+    np.testing.assert_allclose(
+        result["foot_y_px"],
+        [550.0, 400.0] * 3,
+    )
+    np.testing.assert_allclose(
+        result["court_x_ft"],
+        [18.0] * 6,
+    )
+    np.testing.assert_allclose(
+        result["court_y_ft"],
+        [35.0, 20.0] * 3,
+    )
     assert capture.released

@@ -2,8 +2,8 @@
 
 import streamlit as st
 
-from courtvision.detection import process_video
-from courtvision.ui.detection_ui import _cached_player_detector
+from courtvision.detection import process_pose_video
+from courtvision.ui.pose_ui import _cached_pose_detector
 from courtvision.video_io import VideoReadError
 
 
@@ -35,12 +35,12 @@ def render_analyze_clip(video_path, homography):
 
         try:
             with st.spinner("Analyzing full clip..."):
-                st.session_state["detections_df"] = process_video(
+                st.session_state["detections_df"] = process_pose_video(
                     video_path,
                     homography,
-                    _cached_player_detector(),
+                    _cached_pose_detector("yolov8n-pose.pt"),
                     step=frame_step,
-                    max_players=2 if match_type == "Singles" else 4,
+                    max_per_side=1 if match_type == "Singles" else 2,
                     progress_callback=update_progress,
                 )
             st.session_state["detections_frames_processed"] = (

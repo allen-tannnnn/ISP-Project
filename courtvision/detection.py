@@ -570,3 +570,64 @@ def process_video(
         "court_y_ft",
     ]
     return pd.DataFrame(rows, columns=columns)
+
+
+def process_pose_video(
+    video_path: str | Path,
+    H: np.ndarray,
+    detector: PoseDetector,
+    step: int = 3,
+    max_per_side: int = 1,
+    margin_x_ft: float = 4,
+    margin_y_ft: float = 25,
+    progress_callback: Callable[[int, int], None] | None = None,
+) -> pd.DataFrame:
+    """Detect poses in sampled frames and return court positions."""
+    if isinstance(step, bool) or not isinstance(step, int) or step < 1:
+        raise ValueError("step must be a positive integer.")
+
+    capture, metadata = open_video(video_path)
+    total = (metadata.frame_count + step - 1) // step
+    rows: list[dict[str, int | float | str]] = []
+    done = 0
+    try:
+        for frame_index, frame in iter_frames(capture, skip_n=step):
+            poses = detector.detect_poses(frame)
+            kept, _excluded, _skipped = classify_pose_players(
+                poses,
+                H,
+                margin_x_ft=margin_x_ft,
+                margin_y_ft=margin_y_ft,
+                max_per_side=max_per_side,
+            )
+            for pose in kept:
+                (foot_x_px, foot_y_px), _foot_source = _pose_foot_point(pose)
+                rows.append(
+                    {
+                        "frame_index": frame_index,
+                        "time_sec": frame_index / metadata.fps,
+                        "side": pose["side"],
+                        "confidence": pose["confidence"],
+                        "foot_x_px": foot_x_px,
+                        "foot_y_px": foot_y_px,
+                        "court_x_ft": pose["court_x_ft"],
+                        "court_y_ft": pose["court_y_ft"],
+                    }
+                )
+            done += 1
+            if progress_callback is not None:
+                progress_callback(done, total)
+    finally:
+        capture.release()
+
+    columns = [
+        "frame_index",
+        "time_sec",
+        "side",
+        "confidence",
+        "foot_x_px",
+        "foot_y_px",
+        "court_x_ft",
+        "court_y_ft",
+    ]
+    return pd.DataFrame(rows, columns=columns)
